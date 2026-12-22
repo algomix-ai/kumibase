@@ -80,6 +80,9 @@ nav .dashed { margin-top: 10px; justify-content: center; }
 .persona { margin-left: auto; color: var(--sub); font-size: .86rem; flex-wrap: nowrap; flex: none; }
 .persona select { width: auto; margin: 0; padding: 6px 9px; font-weight: 600; color: var(--ink); }
 #warning, .hint { background: #fff3d9; color: #815215; font-size: .9rem; padding: 10px 4%; }
+#warning { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 14px; }
+#warning a { color: #075f52; font-weight: 600; }
+#warning code { font-size: .85rem; }
 #view { max-width: 1380px; margin: auto; padding: 36px 4% 64px; }
 .heading { margin-bottom: 26px; }
 .section-title { margin: 34px 0 14px; display: flex; gap: 10px; align-items: center; }

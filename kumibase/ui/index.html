@@ -16,8 +16,15 @@
   <button id="shade" aria-label="メニューを閉じる"></button>
   <div id="shell">
     <header id="top"></header>
-    <div id="warning" hidden>共有デモ ・ 合成サンプルデータ専用です。実際の個人情報（PII）や機密情報は入力しないでください。
-      社内データはローカルで <code>pip install kumibase &amp;&amp; kumibase serve</code></div>
+    <div id="warning" hidden>
+      <strong>無料 OSS・標準ライブラリのみ</strong>
+      <span class="row">
+        <a href="https://github.com/algomix-ai/kumibase" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://pypi.org/project/kumibase/" target="_blank" rel="noopener noreferrer">PyPI</a>
+      </span>
+      <span>共有合成デモ（30分ごとに自動初期化・個人情報（PII）や機密情報の入力禁止）</span>
+      <a href="https://github.com/algomix-ai/kumibase#はじめる" target="_blank" rel="noopener noreferrer"><code>pip install kumibase &amp;&amp; kumibase serve --demo</code></a>
+    </div>
     <main id="view">読み込み中…</main>
   </div>
   <dialog aria-labelledby="dialog-title"></dialog>

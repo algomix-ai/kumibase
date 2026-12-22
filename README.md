@@ -1,6 +1,11 @@
 # KumiBase
 
-少人数チーム向けの業務アプリ作成ツールです。Python 3.10 以上と標準ライブラリだけで動作します。ブラウザ UI、SQLite、帳票を同梱し、インストール後はオフラインで使えます。
+**1〜9名のチーム向けに、kintone の CSV から業務アプリを作れる無料 OSS です。**
+Python 3.10 以上の標準ライブラリだけで動作し、外部依存はゼロ。ブラウザ UI、SQLite、帳票を同梱しています。アプリ作成と下書き抽出は、既定ではオフラインで動く決定論的なルールを使います。ローカル版では必要に応じて OpenAI 互換 LLM も使えます。
+
+[Live Demo](https://kumibase.algomixai.com/)（共有・合成データ専用） · [PyPI](https://pypi.org/project/kumibase/) · [GitHub](https://github.com/algomix-ai/kumibase)
+
+![ワークスペースでアプリと承認待ちの件数を確認](https://raw.githubusercontent.com/algomix-ai/kumibase/main/docs/screenshots/workspace.png)
 
 ## はじめる
 
@@ -16,11 +21,19 @@ http://127.0.0.1:8765/ を開きます。空のワークスペースに合成デ
 kumibase serve --db team.db --role member
 ```
 
-既定のファイルは実行ディレクトリの `kumibase.db` です。ロールは操作体験用です。本人確認・アクセス制御はありません。信頼できる単一チームの端末で使い、外部公開しないでください。
+既定のファイルは実行ディレクトリの `kumibase.db` です。ロールは操作体験用です。**v0.1 は単一チーム向けのローカルサーバーで、ログイン認証やアクセス制御はありません。** 信頼できるチームの端末で使い、外部公開しないでください。
 
 ## kintone からの移行
 
 kintone の業務台帳を CSV で書き出し、「アプリを作成」から UTF-8（BOM 対応）または Shift-JIS（CP932）のコピーを選択します。除外列・型・サンプルを確認して移行し、件数、金額、状態を照合してください。権限、添付ファイル、コメント履歴やプラグインは移行しません。独自状態の遷移順と権限は利用前に確認してください。フォーム受付と A4 印刷を同梱しています。帳票の法令適合と税額は利用者が確認してください。
+
+## 画面例
+
+![AI 下書きで抽出内容と根拠を確認](https://raw.githubusercontent.com/algomix-ai/kumibase/main/docs/screenshots/ai-inbox.png)
+
+![A4 請求書の印刷プレビュー](https://raw.githubusercontent.com/algomix-ai/kumibase/main/docs/screenshots/invoice-a4.png)
+
+![スマートフォンでの表示](https://raw.githubusercontent.com/algomix-ai/kumibase/main/docs/screenshots/mobile.png)
 
 ## English quickstart
 
