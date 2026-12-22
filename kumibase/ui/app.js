@@ -1,0 +1,571 @@
+'use strict';
+
+const $ = selector => document.querySelector(selector);
+const API = '/api/kumibase/';
+const view = $('#view'), dialog = $('dialog');
+let workspace, role, page, noticeTimer, revision = 0;
+
+function el(tag, cls, ...children) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  node.append(...children.filter(item => item != null));
+  return node;
+}
+
+const paths = {
+  home: 'M3 10l9-7 9 7v10H3z M9 20v-7h6v7',
+  apps: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
+  records: 'M4 4h16v16H4z M4 9h16 M4 14h16 M10 9v11',
+  approvals: 'M8 5H5v16h14V5h-3 M9 3h6v4H9z M8 13l3 3 5-5',
+  deals: 'M3 7h18v13H3z M9 7V4h6v3 M3 12q9 4 18 0 M12 12v3',
+  customers: 'M15 21v-2a6 5 0 0 0-12 0v2 M9 4a3.5 3.5 0 1 1-.01 0 M16 5q6 3 0 6 M17 14q5 1 4 7',
+  ai: 'M10 5Q9 13 2 14q7 1 8 8 1-7 8-8-7-1-8-9z M18 2q0 4-4 4 4 0 4 4 0-4 4-4-4 0-4-4z',
+  menu: 'M3 5h18 M3 12h18 M3 19h18', next: 'M9 6l6 6-6 6',
+  add: 'M5 12h14 M12 5v14', close: 'M6 6l12 12 M18 6L6 18',
+  reset: 'M4 11a8 8 0 1 1 1 5 M4 5v6h6', user: 'M12 3a4 4 0 1 1-.01 0 M4 21a8 7 0 0 1 16 0',
+  search: 'M10 3a7 7 0 1 1-.01 0 M15 15l6 6', down: 'M4 16v4h16v-4 M12 3v12 M7 10l5 5 5-5',
+  form: 'M5 3h14v18H5z M9 8h6 M9 12h6 M9 16h3', check: 'M4 12l5 5L20 6',
+};
+function icon(key) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg'), path = document.createElementNS(ns, 'path');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  path.setAttribute('d', paths[key]);
+  svg.append(path);
+  return svg;
+}
+function tile(key, color = key) { return el('span', 'tile ' + color, icon(key)); }
+function appTile(slug) {
+  return tile(['approvals', 'customers', 'deals'].includes(slug) ? slug : 'records');
+}
+function btn(label, fn, cls = '', symbol) {
+  const b = el('button', cls, symbol && icon(symbol), label);
+  b.type = 'button';
+  b.onclick = async () => {
+    b.disabled = true;
+    try { await fn(); } catch (err) { notify(err.message, true); }
+    finally { b.disabled = false; }
+  };
+  return b;
+}
+function link(label, href, newTab = false) {
+  const a = el('a', '', label);
+  a.href = href;
+  if (newTab) { a.target = '_blank'; a.rel = 'noopener noreferrer'; }
+  return a;
+}
+function input(placeholder, type = 'text', value = '') {
+  const control = el(type === 'textarea' ? 'textarea' : 'input');
+  if (type !== 'textarea') control.type = type;
+  control.placeholder = placeholder;
+  control.value = value;
+  return control;
+}
+function select(options, value) {
+  const s = el('select');
+  for (const item of options) s.add(Array.isArray(item) ? new Option(item[1], item[0]) : new Option(item, item));
+  if (value != null) s.value = value;
+  return s;
+}
+function form(label, fn, ...contents) {
+  const submit = el('button', 'primary', label);
+  const node = el('form', 'stack', ...contents, el('div', 'row end', submit));
+  node.onsubmit = async event => {
+    event.preventDefault();
+    submit.disabled = true;
+    try { await fn(); } catch (err) { notify(err.message, true); }
+    finally { submit.disabled = false; }
+  };
+  return node;
+}
+function notify(message, bad = false) {
+  const note = $('#notice');
+  (dialog?.open ? dialog : document.body).append(note);
+  note.textContent = message;
+  note.className = bad ? 'bad' : '';
+  note.hidden = false;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => note.hidden = true, 4000);
+}
+async function api(route, data, method = data ? 'POST' : 'GET') {
+  const response = await fetch(API + route, {
+    method, headers: {'Content-Type': 'application/json'},
+    body: data ? JSON.stringify(role ? {...data, role} : data) : undefined,
+  });
+  const result = await response.json();
+  if (!response.ok) throw Error(result.error || '通信に失敗しました');
+  return result;
+}
+
+function modal(title, drawer = false) {
+  const close = btn('閉じる', () => dialog.close(), 'icon', 'close');
+  close.setAttribute('aria-label', '閉じる');
+  const body = el('div', 'stack modal-body');
+  document.body.append($('#notice'));
+  dialog.className = drawer ? 'drawer' : '';
+  const heading = el('h2', '', title);
+  heading.id = 'dialog-title';
+  dialog.replaceChildren(el('header', 'row between', heading, close), body);
+  dialog.showModal();
+  dialog.scrollTop = 0;
+  return body;
+}
+function badge(status) {
+  const tone = new Map([['確認済','mint'], ['承認済','mint'], ['差し戻し','red'], ['申請中','gold']]);
+  return el('span', 'badge ' + (tone.get(status) || ''), status);
+}
+function display(f, value) {
+  if (value == null || value === '') return '—';
+  if (typeof value === 'boolean') return value ? 'はい' : 'いいえ';
+  if (Array.isArray(value)) return value.join('、');
+  if (f.type === 'currency' || (f.type === 'formula' && ['tax','total'].includes(f.key))) {
+    return '¥' + Number(value).toLocaleString('ja-JP');
+  }
+  return String(value);
+}
+
+async function editor(spec, data = {}, draft) {
+  const fields = el('div', 'fields'), readers = [];
+  const targets = new Map();
+  for (const f of spec.fields) {
+    const v = Object.hasOwn(data, f.key) ? data[f.key] : null;
+    if (f.type === 'status') continue;
+    if (f.type === 'formula') {
+      fields.append(el('label', '', f.label + ' ・ 自動計算', el('output', '', v == null ? '保存時に計算' : display(f, v))));
+      continue;
+    }
+    let control;
+    if (f.type === 'lookup') {
+      if (!targets.has(f.lookup_app)) targets.set(f.lookup_app, await api('apps/' + f.lookup_app + '/records'));
+      const choices = targets.get(f.lookup_app).map(r => [r.id, r.data[f.lookup_field] || '#' + r.id]);
+      control = select([['', '選択してください'], ...choices], v);
+    } else if (f.type === 'multiselect') {
+      control = select(f.options);
+      control.multiple = true;
+      for (const opt of control.options) opt.selected = (v || []).includes(opt.value);
+    } else if (f.type === 'select') {
+      control = select([['','選択してください'], ...f.options], v);
+    } else if (f.type === 'checkbox') {
+      control = input('', 'checkbox');
+      control.checked = !!v;
+    } else {
+      control = input('', f.type === 'currency' ? 'number' : f.type, v ?? '');
+      control.step = 'any';
+    }
+    control.required = f.required && f.type !== 'checkbox';
+    const box = el('label', f.type === 'textarea' ? 'wide' : '', f.label + (f.required ? ' *' : ''), control);
+    if (draft && Object.hasOwn(draft.field_confidence, f.key)) {
+      box.append(el('small', 'evidence', Math.round(draft.field_confidence[f.key] * 100) + '% ・ ' + draft.evidence_snippets[f.key]));
+    }
+    fields.append(box);
+    readers.push(() => {
+      let value = control.value;
+      if (control.multiple) value = Array.from(control.selectedOptions, o => o.value);
+      else if (f.type === 'checkbox') value = control.checked;
+      else if (value === '') value = null;
+      else if (['currency','number','lookup'].includes(f.type)) value = Number(value);
+      return [f.key, value];
+    });
+  }
+  return {fields, values: () => Object.fromEntries(readers.map(read => read()))};
+}
+
+async function publicForm() {
+  const route = 'public-forms/' + location.pathname.split('/').pop();
+  const spec = await api(route);
+  const edit = await editor(spec);
+  const trap = input('Website');
+  trap.name = 'website';
+  trap.hidden = true;
+  trap.autocomplete = 'off';
+  $('#public').replaceChildren(el('h1', '', spec.name), el('p', '', '* は必須項目です。'),
+    form('送信する', async () => {
+      const receipt = await api(route, {data: edit.values(), honeypot: trap.value});
+      $('#public').replaceChildren(el('h1', '', '送信を受け付けました'), el('p', '', '受付 ID　' + receipt.receipt_id));
+    }, trap, edit.fields));
+}
+
+function persona(fn) {
+  const control = select(workspace.roles, role);
+  control.onchange = () => { role = control.value; fn?.(); };
+  return el('label', 'persona row', icon('user'), '操作ロール', control);
+}
+function go(destination) {
+  document.body.classList.remove('nav-open');
+  if (location.hash.slice(1) === destination) return refresh();
+  location.hash = destination;
+}
+const openApp = slug => go('app/' + slug);
+function navigation(spec) {
+  const summary = workspace.summary;
+  const nav = (key, label, mark, count) => {
+    const b = btn(label, () => go(key), key === page ? 'active' : '');
+    b.prepend(mark);
+    if (count != null) b.append(el('span', 'counter', String(count)));
+    return b;
+  };
+  $('nav').replaceChildren(nav('', 'ホーム', icon('home')),
+    nav('inbox', 'AI 下書き', icon('ai'), summary.pending_drafts),
+    el('div', 'nav-title', 'アプリ一覧'),
+    ...workspace.apps.map(({spec, count}) => nav('app/' + spec.slug, spec.name, appTile(spec.slug), count)),
+    btn('アプリを作成', builder, 'dashed', 'add'));
+  const menu = btn('メニュー', () => {
+    const small = matchMedia('(max-width:940px)').matches;
+    document.body.classList.toggle(small ? 'nav-open' : 'nav-closed');
+  }, 'icon menu', 'menu');
+  menu.setAttribute('aria-label', 'メニュー');
+  $('#top').replaceChildren(menu, el('span', 'crumb', 'ワークスペース'), icon('next'),
+    el('strong', '', spec?.name || (page === 'inbox' ? 'AI 下書き' : 'ホーム')), persona());
+  const foot = $('#foot');
+  foot.replaceChildren(el('strong', 'connection', workspace.demo ? 'デモ環境' : 'ローカル環境'));
+  if (workspace.demo) foot.append(btn('デモをリセット', async () => {
+    if (!confirm('デモ内のすべての変更を消去し、サンプルを復元しますか？')) return;
+    await api('demo/reset', {});
+    go('');
+  }, 'plain', 'reset'));
+  if (workspace.hosted) foot.append(el('div','row',link('プライバシー','/kumibase/privacy'),
+    link('利用条件','/kumibase/terms'), link('サポート','/kumibase/support')));
+}
+
+function heading(title, action) {
+  return el('div', 'row between heading', el('h1', '', title), action);
+}
+function overview() {
+  const summary = workspace.summary;
+  const stats = [['apps','アプリ',summary.apps],['records','レコード',summary.records],
+    ['approvals','承認待ち', summary.pending_approvals],['ai','AI 下書き',summary.pending_drafts]];
+  const cards = workspace.apps.map(({spec, count, pending}) => {
+    const card = btn('', () => openApp(spec.slug), 'card app');
+    card.append(el('div','row',appTile(spec.slug),el('h3','',spec.name),icon('next')),
+      el('div','row',el('strong','',String(count)), '件のレコード', pending ? el('span','badge gold', '承認待ち ' + pending) : null));
+    return card;
+  });
+  view.replaceChildren(heading('ワークスペース', btn('アプリを作成', builder, 'primary', 'add')),
+    el('div', 'stats', ...stats.map(([key,label,n]) =>
+      el('div', 'card stat', tile(key), el('div','',label,el('b','',n.toLocaleString()))))),
+    el('h2','section-title','アプリ一覧',el('small','',String(cards.length))),
+    el('div','cards',...cards, btn('新しいアプリを作成', builder, 'dashed create', 'add')));
+  if (cards.length) return recent();
+}
+async function recent() {
+  const block = el('div','card recent');
+  view.append(el('div', 'row between section-title', el('h2','','確認が必要な下書き'),
+    btn('すべて見る', () => go('inbox'), 'plain', 'next')), block);
+  const drafts = await api('drafts');
+  if (!drafts.length) block.append(el('p','empty','確認待ちの下書きはありません。'));
+  for (const d of drafts.slice(-3).reverse()) {
+    const spec = findSpec(d.app_slug);
+    const item = btn('', () => go('inbox'), 'task');
+    item.append(tile('ai'), el('strong','', d.extracted_data.title || d.raw_text.slice(0,40)),
+      el('span','muted',spec?.name || d.app_slug),el('span','badge violet','確認待ち'),icon('next'));
+    block.append(item);
+  }
+}
+function findSpec(slug) { return workspace.apps.find(a => a.spec.slug === slug)?.spec; }
+async function refresh() {
+  const turn = ++revision;
+  const state = await api('workspace');
+  if (turn !== revision) return;
+  workspace = state;
+  if (!state.roles.includes(role)) role = state.roles[0];
+  page = location.hash.slice(1);
+  const spec = page.startsWith('app/') && findSpec(page.slice(4));
+  if (!spec && page !== 'inbox') page = '';
+  navigation(spec);
+  if (spec) await records(spec);
+  else if (page === 'inbox') await inbox();
+  else await overview();
+}
+
+function table(headers, rows) {
+  const body = el('tbody');
+  for (const {values, open} of rows) {
+    const row = el('tr');
+    values.forEach((v, i) => {
+      const cell = el('td', '', v);
+      cell.dataset.label = headers[i];
+      row.append(cell);
+    });
+    if (open) {
+      row.tabIndex = 0;
+      row.onclick = open;
+      row.onkeydown = event => { if (event.key === 'Enter') open(); };
+    }
+    body.append(row);
+  }
+  return el('div','table-wrap card',el('table','',
+    el('thead','',el('tr','',...headers.map(h => el('th','',h)))), body));
+}
+
+async function records(spec) {
+  const path = 'apps/' + spec.slug;
+  const search = input('レコードを検索', 'search');
+  const pills = el('div','row pills'), results = el('section');
+  const exportCsv = (name, encoding) => link(name, API + path + '/export.csv?encoding=' + encoding);
+  view.replaceChildren(heading(spec.name, btn('新規レコード', async () => {
+    const body = modal('新規レコード');
+    const edit = await editor(spec);
+    body.append(form('登録する', async () => {
+      const created = await api(path + '/records', {data: edit.values()});
+      dialog.close();
+      await refresh();
+      await detail(spec, created.id);
+    }, edit.fields));
+  }, 'primary','add')),
+  el('div','row tools',el('label','search',icon('search'),search),
+    btn('外部フォーム管理', () => manageForms(spec), '', 'form'),
+    el('div','row exports',icon('down'),'CSV', exportCsv('UTF-8 BOM','utf-8-sig'),exportCsv('Shift-JIS (CP932)','cp932'))),
+  pills, results);
+  const fields = spec.fields.filter(f => f.type !== 'status');
+  const headers = [...(spec.workflow ? ['状態'] : []), ...fields.map(f => f.label)];
+  const entries = await api(path + '/records');
+  let status = '';
+  function show() {
+    const term = search.value.trim().toLocaleLowerCase();
+    const rows = [];
+    for (const record of entries) {
+      if (status && status !== record.status) continue;
+      const values = fields.map(f => display(f, record.lookup_display[f.key] ?? record.data[f.key]));
+      if (term && ![...values, ...Object.values(record.data), record.status].some(v => String(v).toLocaleLowerCase().includes(term))) continue;
+      if (spec.workflow) values.unshift(badge(record.status));
+      rows.push({values, open: () => detail(spec, record.id).catch(e => notify(e.message,true))});
+    }
+    results.replaceChildren(rows.length ? table(headers, rows) : el('p','card empty','該当するレコードはありません。'),
+      el('p','muted',rows.length + ' 件を表示'));
+  }
+  if (spec.workflow) {
+    for (const option of ['', ...spec.workflow.statuses]) {
+      const pill = btn(option || 'すべて', () => {
+        status = option;
+        for (const node of pills.children) node.classList.toggle('active', node === pill);
+        show();
+      }, option ? '' : 'active');
+      pills.append(pill);
+    }
+  }
+  search.oninput = show;
+  show();
+}
+
+function manageForms(spec) {
+  const body = modal('外部フォーム管理');
+  const route = 'apps/' + spec.slug + '/public-forms';
+  const url = input('発行済みの URL を貼り付け');
+  const actions = el('div','row');
+  const prefix = location.origin + (workspace.hosted && location.pathname.startsWith('/kumibase') ? '/kumibase' : '') + '/f/';
+  function update() {
+    actions.replaceChildren();
+    if (!url.value.startsWith(prefix) || !/^[\w-]+$/.test(url.value.slice(prefix.length))) return;
+    const token = url.value.slice(prefix.length);
+    actions.append(link('開く ↗',url.value,true), btn('コピー', async () => {
+      url.select();
+      await navigator.clipboard.writeText(url.value);
+      notify('リンクをコピーしました');
+    }), btn('リンクを失効', async () => {
+      await api(route + '/revoke', {token});
+      url.value = '';
+      update();
+      notify('失効しました');
+    }, 'danger'));
+  }
+  url.oninput = update;
+  body.append(el('p','','外部から入力のみ受け付けます。リンクは発行時だけ表示されます。失効時には保存した URL を貼り付けてください。'),
+    btn('リンクを発行', async () => {
+      const result = await api(route, {});
+      url.value = prefix + result.token;
+      update();
+    }, 'primary'), url, actions);
+}
+
+async function detail(spec, id, tab = 'コメント') {
+  const body = modal(spec.name + '　#' + id, true);
+  const path = 'apps/' + spec.slug + '/records/' + id;
+  const {record, comments, audit} = await api(path);
+  async function save(suffix, data, method) {
+    await api(path + suffix, data, method);
+    await refresh();
+    await detail(spec, id);
+  }
+  if (spec.workflow) {
+    const comment = input('コメント（差し戻し時は必須）');
+    const actions = el('div','row');
+    const names = new Map([['申請中','申請する'],['確認済','確認済にする'],['承認済','承認する'],['差し戻し','差し戻す']]);
+    function transitions() {
+      actions.replaceChildren();
+      const edges = spec.workflow.transitions.filter(t => t.from_status === record.status);
+      for (const edge of edges.filter(t => t.roles.includes(role))) {
+        const target = edge.to_status;
+        actions.append(btn(names.get(target) || target + ' に変更', async () => {
+          if ((target === '差し戻し' || edge.require_comment) && !comment.value.trim()) {
+            comment.focus();
+            throw Error('コメントを入力してください');
+          }
+          await save('/transition', {to_status: target, comment: comment.value});
+        }, target === '差し戻し' ? 'danger' : 'primary'));
+      }
+      comment.hidden = !actions.childElementCount;
+      if (comment.hidden) actions.append(edges.length ? '現在のロールで可能な操作はありません。' : 'この申請は完了しました。');
+    }
+    transitions();
+    body.append(el('section','workflow stack',el('div','row between',badge(record.status),persona(() => {
+      transitions();
+      $('#top select').value = role;
+    })), comment, actions));
+  }
+  const edit = await editor(spec, record.data);
+  const docs = el('div','row prints','A4');
+  for (const [kind,label] of Object.entries({quote:'見積書',invoice:'請求書',approval:'稟議書',generic:'帳票印刷'})) {
+    docs.append(link(label + ' ↗', API + path + '/document?kind=' + kind, true));
+  }
+  const tabs = el('div','row pills'), log = el('div','stack');
+  function history(selected) {
+    const discussion = selected === 'コメント';
+    tabs.replaceChildren(...['コメント','監査ログ'].map(t => btn(t, () => history(t), t === selected ? 'active' : '')));
+    log.replaceChildren();
+    for (const item of discussion ? comments : audit) {
+      const stamp = new Date(item.created_at).toLocaleString('ja-JP');
+      const text = discussion ? item.body : [item.action, item.from_status, item.to_status, item.comment].filter(Boolean).join(' ・ ');
+      log.append(el('article','entry',el('small','muted', item.actor + '　' + stamp),el('div','',text)));
+    }
+    if (discussion) {
+      const message = input('コメントを入力', 'textarea');
+      message.required = true;
+      log.append(form('投稿する', () => save('/comments', {body: message.value}), message));
+    }
+  }
+  history(tab);
+  body.append(form('変更を保存', () => save('', {data: edit.values()}, 'PATCH'), edit.fields), docs, tabs, log);
+}
+
+const templates = new Map([
+  ['工事日報管理','現場名、作業日、担当者、作業人数、作業内容(textarea)'],
+  ['備品貸出管理','備品名、利用者、貸出日、返却期限、返却済(checkbox)'],
+  ['採用選考管理','応募職種、候補者、面接日、評価、担当者'],
+]);
+const sampleCSV = '\uFEFFレコード番号,作成者,件名,金額,納期,ステータス\n1,見本,店舗ロゴ制作,85000,2026/12/20,申請中\n2,見本,内覧会パネル,32000,2026/12/24,承認済';
+
+async function encodeFile(file) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let raw = '';
+  for (let i = 0; i < bytes.length; i += 8192) raw += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  return btoa(raw);
+}
+function builder() {
+  document.body.classList.remove('nav-open');
+  const body = modal('アプリを作成');
+  const tabs = el('div','row pills'), controls = el('div','stack'), preview = el('div','stack');
+  body.append(tabs, controls, preview);
+  function switchMode(csv) {
+    tabs.replaceChildren(btn('自然文から作成', () => switchMode(false), csv ? '' : 'active','ai'),
+      btn('CSV / kintone から移行', () => switchMode(true), csv ? 'active' : '','records'));
+    preview.replaceChildren();
+    const text = input(csv ? 'CSV を貼り付け' : '例　案件管理に担当者、訪問日を追加 / Inventory with fields: warehouse', 'textarea');
+    const file = input('', 'file');
+    file.accept = '.csv';
+    file.onchange = () => { text.value = ''; preview.replaceChildren(); };
+    text.oninput = () => { file.value = ''; preview.replaceChildren(); };
+    const chips = el('div','row chips');
+    function fill(value) {
+      text.value = value;
+      text.oninput();
+    }
+    if (csv) {
+      chips.append(btn('kintone サンプル CSV で試す', () => fill(sampleCSV)));
+    } else {
+      for (const [title, fields] of templates) chips.append(btn(title, () => fill(title + '　項目：' + fields)));
+    }
+    controls.replaceChildren(chips);
+    if (workspace.hosted) controls.append(el('small','hint','共有デモでは合成データのみ使用してください。実ファイルの取り込みはローカル版で利用できます。'));
+    else if (csv) controls.append(file);
+    controls.append(text,
+      btn('プレビュー', async () => {
+        let spec, source;
+        preview.replaceChildren();
+        if (csv) {
+          source = file.files.length ? {csv_base64: await encodeFile(file.files[0])} : {csv: text.value};
+          const result = await api('csv/preview', source);
+          spec = result.spec;
+          const report = result.report;
+          preview.append(el('p','hint',report.encoding + ' ・ ' + report.row_count + ' 行　除外列　' + (report.skipped_columns.join('、') || 'なし')),
+            table(spec.fields.map(f => f.label), result.sample.map(r => ({values: spec.fields.map(f => display(f, r[f.key]))}))));
+        } else {
+          spec = await api('compile', {prompt: text.value});
+          const preset = text.value.split('　')[0];
+          if (templates.has(preset)) spec.name = preset;
+        }
+        const name = input('アプリ名', 'text', spec.name);
+        name.required = true;
+        const base = spec.slug;
+        let i = 2;
+        while (findSpec(spec.slug)) spec.slug = base + '-' + i++;
+        const fields = el('div','row chips', ...spec.fields.map(f => el('span','badge',f.label + ' ・ ' + f.type)));
+        const flow = spec.workflow ? el('details', '', el('summary', '', '承認フロー ・ 初期状態「' + spec.workflow.initial_status + '」'),
+          ...spec.workflow.transitions.map(t => el('p', 'muted', t.from_status + ' → ' + t.to_status + '　' + t.roles.join(' / '),
+            t.require_comment || t.to_status === '差し戻し' ? '（コメント必須）' : ''))) : el('small', 'muted', '承認フローなし');
+        preview.append(form(csv ? '移行して作成' : 'この内容で作成', async () => {
+          spec.name = name.value;
+          const created = csv ? await api('csv/import', {...source, name: spec.name, slug: spec.slug}) : await api('apps', {spec});
+          dialog.close();
+          go('app/' + created.slug);
+        }, el('label','','アプリ名', name), fields, flow));
+        preview.scrollIntoView({block:'nearest'});
+      },'primary'));
+  }
+  switchMode(false);
+}
+
+async function inbox() {
+  if (!workspace.apps.length) {
+    view.replaceChildren(heading('AI 下書き',btn('アプリを作成',builder,'primary','add')),el('p','','まず登録先のアプリを作成してください。'));
+    return;
+  }
+  const target = select(workspace.apps.map(({spec}) => [spec.slug,spec.name]), findSpec('deals')?.slug);
+  const raw = input('メール、チャット、見積の原文を貼り付け', 'textarea');
+  raw.required = true;
+  const sample = btn('サンプルメールを試す', () => {
+    raw.value = '件名：春の展示会チラシ制作\n顧客名：架空デザイン合同会社\nいつもお世話になっております。下記の内容でお見積りをお願いします。\n金額：18万円\n納期：2027年2月15日\n備考：A4両面、500部を希望します。';
+  });
+  const queue = el('div','stack');
+  view.replaceChildren(heading('AI 下書き承認トレイ'), el('section','card panel',
+    form('下書きを作成', async () => {
+      await api('apps/' + target.value + '/intake', {raw_text: raw.value});
+      await refresh();
+    }, el('div','row between',el('label','','登録先アプリ',target),sample),raw)),
+    el('h2','section-title','確認待ち'),queue);
+  const drafts = await api('drafts');
+  if (!drafts.length) queue.append(el('p','empty','すべて確認済みです。'));
+  for (const draft of drafts.reverse()) {
+    const spec = findSpec(draft.app_slug);
+    if (!spec) continue;
+    const edit = await editor(spec, draft.extracted_data, draft);
+    const route = 'drafts/' + draft.id;
+    const review = form('承認して本登録', async () => {
+      await api(route + '/approve', {data: edit.values()});
+      await refresh();
+      notify('登録しました');
+    }, el('div','row',appTile(spec.slug), el('h3','',spec.name),badge(draft.source_label)),
+    el('details','',el('summary','','原文を確認'),el('p','raw',draft.raw_text)),
+    ...draft.warnings.map(w => el('small','hint',w)),edit.fields);
+    review.lastChild.prepend(btn('却下', async () => {
+      await api(route + '/reject', {});
+      await refresh();
+    },'danger'));
+    queue.append(el('article','card panel',review));
+  }
+}
+
+if ($('#public')) {
+  publicForm().catch(err => $('#public').textContent = err.message);
+} else {
+  $('#shade').onclick = () => document.body.classList.remove('nav-open');
+  window.onhashchange = () => {
+    clearTimeout(noticeTimer);
+    const note = $('#notice');
+    note.hidden = true;
+    note.textContent = '';
+    dialog.close();
+    refresh().catch(err => notify(err.message, true));
+  };
+  window.onhashchange();
+}

@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kumibase"
+version = "0.1.0"
+description = "Offline Japanese business apps, CSV migration and approval workflows"
+requires-python = ">=3.10"
+dependencies = []
+readme = "README.md"
+license = "MIT"
+authors = [{name = "Algomix Inc.", email = "support@algomix.jp"}]
+
+[project.urls]
+Homepage = "https://kumibase.algomixai.com/"
+Repository = "https://github.com/algomix-ai/kumibase"
+Issues = "https://github.com/algomix-ai/kumibase/issues"
+
+[project.scripts]
+kumibase = "kumibase.cli:main"
+
+[tool.setuptools]
+packages = ["kumibase"]
+include-package-data = false
+
+[tool.setuptools.package-data]
+kumibase = ["ui/*", "templates/*"]
