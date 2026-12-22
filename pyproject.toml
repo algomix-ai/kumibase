@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kumibase"
-version = "0.1.1"
+version = "0.1.2"
 description = "Offline Japanese business apps, CSV migration and approval workflows"
 requires-python = ">=3.10"
 dependencies = []

@@ -42,8 +42,12 @@ class Response:
     headers: dict = field(default_factory=dict)
 
 
+def _encode(data):
+    return json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
+
+
 def json_response(data, status=200):
-    return Response(json.dumps(data, ensure_ascii=False, allow_nan=False).encode(), "application/json", status)
+    return Response(_encode(data), "application/json", status)
 
 
 def error(status, message):
@@ -65,6 +69,95 @@ def _reset(store):
         fresh.db.backup(store.db)
 
 
+def _is_blank(db):
+    """Neither marked for another purpose nor ever given a table."""
+    return not (
+        db.execute("PRAGMA application_id").fetchone()[0]
+        or db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+    )
+
+
+def seed_demo_file(db_path):
+    """Seed a workspace, making it resettable only if this call created its first tables."""
+    db_path = Path(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(db_path)) as db:
+        blank = _is_blank(db)
+    with KumiBaseStore(db_path) as store, store.db:
+        store.db.execute("BEGIN IMMEDIATE")
+        # Every app and record leaves an audit entry, so this catches a process that got in first.
+        used = store.db.execute("SELECT 1 FROM audit_logs LIMIT 1").fetchone()
+        result = store.seed_demo()
+        if blank and not used:
+            store.db.execute(f"PRAGMA application_id={DEMO_ID}")
+        return result
+
+
+def _newest(entries, room):
+    """Return how many of the last entries fit in room bytes of a JSON array, and their size."""
+    count = used = 0
+    for entry in reversed(entries):
+        size = len(_encode(entry)) + 2
+        if used + size > room:
+            break
+        count += 1
+        used += size
+    return count, used
+
+
+def _detail(store, ref, limit):
+    """A record with its history. Only the oldest history is left out to stay below limit bytes."""
+    comments = [c.to_dict() for c in store.list_comments(*ref)]
+    audit = [e.to_dict() for e in store.list_audit_logs(*ref)]
+
+    def build(kept_comments, kept_audit):
+        omitted = {"comments": len(comments) - kept_comments, "audit": len(audit) - kept_audit}
+        return {
+            "record": record,
+            "comments": comments[omitted["comments"]:],
+            "audit": audit[omitted["audit"]:],
+            "history_omitted": omitted,
+        }
+
+    record = store.get_record(*ref).to_dict()
+    result = build(len(comments), len(audit))
+    if limit is None or len(_encode(result)) < limit:
+        return result
+    # Each list may use half of the room, plus whatever the other one leaves.
+    room = limit - 1 - len(_encode(build(0, 0)))
+    _, used = _newest(audit, room // 2)
+    kept_comments, used = _newest(comments, room - used)
+    kept_audit, _ = _newest(audit, room - used)
+    return build(kept_comments, kept_audit)
+
+
+def _document(store, ref, kind, limit):
+    app, record = store.get_app(ref[0]), store.get_record(*ref)
+    events = store.list_audit_logs(*ref)
+
+    def render(events):
+        return render_document_html(app, record, audit_events=events, template_kind=kind).encode()
+
+    doc = render(events)
+    if limit is None or len(doc) < limit:
+        return doc
+    stamps = [e for e in events if e.action == "transition"]
+
+    def newest(count):
+        note = f"容量の都合により、古い履歴{len(stamps) - count:,}件を省略しています。"
+        return render([{"to_status": "以前の履歴", "comment": note}, *stamps[len(stamps) - count:]])
+
+    # Find the largest number of stamps that fits; everything else in the document is kept.
+    low, high = 0, len(stamps)
+    while high - low > 1:
+        middle = (low + high) // 2
+        if len(newest(middle)) < limit:
+            low = middle
+        else:
+            high = middle
+    return newest(low)
+
+
 def _workspace(store, demo, hosted, roles):
     apps = []
     pending = 0
@@ -83,20 +176,12 @@ def _workspace(store, demo, hosted, roles):
     }
 
 
-def _record(store, slug, record_id, action, method, payload, role, query):
+def _record(store, slug, record_id, action, method, payload, role, query, limit):
     ref = (slug, record_id)
     if method == "GET" and not action:
-        return {
-            "record": store.get_record(*ref).to_dict(),
-            "comments": [c.to_dict() for c in store.list_comments(*ref)],
-            "audit": [e.to_dict() for e in store.list_audit_logs(*ref)],
-        }
+        return _detail(store, ref, limit)
     if method == "GET" and action == "document":
-        doc = render_document_html(
-            store.get_app(slug), store.get_record(*ref), audit_events=store.list_audit_logs(*ref),
-            template_kind=query.get("kind"),
-        )
-        return Response(doc.encode())
+        return Response(_document(store, ref, query.get("kind"), limit))
     if method == "PATCH" and not action:
         return store.update_record(*ref, payload.get("data"), actor=role).to_dict()
     if method == "POST" and action == "comments":
@@ -109,6 +194,9 @@ def _record(store, slug, record_id, action, method, payload, role, query):
 
 
 class Workspace:
+    # A record's detail and documents leave out old history to stay below this many bytes.
+    response_limit = None
+
     def __init__(self, db_path, *, demo=False, hosted=False, role=None):
         if role is not None and role not in ROLES:
             raise ValueError("Unknown operator role")
@@ -127,7 +215,7 @@ class Workspace:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             with closing(sqlite3.connect(self.db_path)) as db:
                 app_id = db.execute("PRAGMA application_id").fetchone()[0]
-                if not app_id and not db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+                if _is_blank(db):
                     db.execute(f"PRAGMA application_id={DEMO_ID}")
                     app_id = DEMO_ID
                 resettable = app_id == DEMO_ID
@@ -271,5 +359,6 @@ class Workspace:
                     return {"revoked": True}
             record = re.fullmatch(r"records/([0-9]+)(?:/([a-z]+))?", action)
             if record:
-                return _record(store, slug, int(record[1]), record[2], method, payload, role, query)
+                return _record(store, slug, int(record[1]), record[2], method, payload, role, query,
+                               self.response_limit)
         return error(404, "Not found")

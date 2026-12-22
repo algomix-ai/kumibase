@@ -28,6 +28,8 @@ from kumibase import (
 from kumibase.cli import DEFAULT_DB, DEMO_DB, parse_args
 from kumibase.formula import FormulaError, evaluate_formula, validate_formula
 from kumibase.intake import LLM_CONFIDENCE
+from kumibase.models import WorkflowTransition
+from kumibase.store import _diff_pair, _diff_summary, _visible
 
 
 def preset(prompt):
@@ -259,20 +261,27 @@ class KumiBaseTests(unittest.TestCase):
         self.assertEqual(reply.parent_id, last.id)
         with self.assertRaises(sqlite3.IntegrityError), s.db:
             s.db.execute("DELETE FROM audit_logs")
-        # Confirmed and approved records are frozen until sent back.
+        # Confirmed records are frozen until sent back; approved ones for good.
         locked = s.create_record("approvals", {"title": "モニター", "amount": 48000})
         lref = ("approvals", locked.id)
         s.transition_record(*lref, "申請中")
         s.transition_record(*lref, "確認済", role="approver")
-        for status in ("確認済", "承認済"):
+        final = "^承認済のレコードは確定済み(?!.*差し戻し).*新しいレコードを作成"
+        for status, message in (("確認済", "^確認済.*差し戻し後に編集"), ("承認済", final)):
             with self.subTest(status):
-                with self.assertRaisesRegex(PermissionError, "差し戻し後に編集"):
+                with self.assertRaisesRegex(PermissionError, message):
                     s.update_record(*lref, {"amount": 9800000})
                 with self.assertRaises(PermissionError):
                     s.delete_record(*lref)
                 self.assertEqual(s.get_record(*lref).data["amount"], 48000)
             if status == "確認済":
                 s.transition_record(*lref, "承認済", role="approver")
+        # The advice follows the app's own workflow, not the status name.
+        app = s.get_app("approvals")
+        app.workflow.transitions.append(WorkflowTransition("承認済", "差し戻し", ["admin"], True))
+        s.update_app(app)
+        with self.assertRaisesRegex(PermissionError, "^承認済.*差し戻し後に編集"):
+            s.update_record(*lref, {"amount": 9800000})
         s.update_record(*ref, {"amount": 31000, "reason": "明細を追加" + "x" * 600}, actor="申請者")
         diff = s.list_audit_logs(*ref)[-1]
         self.assertEqual((diff.action, diff.actor), ("record_updated", "申請者"))
@@ -286,6 +295,96 @@ class KumiBaseTests(unittest.TestCase):
             s.transition_record(*ref, "申請中")
         self.assertEqual(s.get_record(*ref).status, "差し戻し")
         self.assertEqual(s.list_audit_logs(*ref), history)
+
+    def test_audit_diff_shows_the_changed_part_of_any_value(self):
+        s = self.store
+        s.create_app(AppSpec("memo", "メモ", [FieldSpec(f"f{i}", f"項目{i}", "textarea") for i in range(25)]))
+        record = s.create_record("memo", {})
+
+        def diff(before, after, fields=1):
+            for value in (before, after):
+                s.update_record("memo", record.id, {f"f{i}": value for i in range(fields)})
+            comment = s.list_audit_logs("memo", record.id)[-1].comment
+            self.assertLessEqual(len(comment), 500)
+            return comment
+
+        long = "案" * 2000
+        for before, after, shown in (
+            (long + "旧", long + "新", ("旧 -> ", "新")),
+            (long + "旧" + long, long + "新" + long, ("案旧案", "案新案")),
+            ("始" + long + "旧", "初" + long + "新", ("始案", "案旧 -> 初案", "案新")),
+            (long, long + "追", ("案 -> ", "案追")),
+            ("a b", "a  b", ("a␣b -> a␣␣b",)),
+            (long + "\n", long + "\u3000", ("案⏎ -> ", "案[U+3000]")),
+            ("a  b", "a␣␣b", ("a␣␣b -> a[U+2423][U+2423]b",)),
+            ("（空）", "", ('"（空）" -> ""',)),
+        ):
+            with self.subTest(shown=shown):
+                comment = diff(before, after)
+                for text in shown:
+                    self.assertIn(text, comment)
+        comment = diff(long + "旧", long + "新", fields=8)
+        for i in range(8):
+            self.assertRegex(comment, f"項目{i}: …案+旧 -> …案+新")
+        comment = diff(long + "旧", long + "新", fields=25)
+        listed = comment.count("旧 -> ")
+        self.assertGreater(listed, 1)
+        self.assertTrue(comment.endswith(f"新（ほか{25 - listed}項目の変更は省略）"), comment)
+
+    def test_audit_notation_never_hides_a_change(self):
+        # Both notations, their literal spelling and the ellipsis, whole and cut out of long text.
+        tokens = ("a", " ", "\u00a0", "␣", "\n", "\u200b", "[", "U+00A0]", "[U+00A0]", "[U+2423]", "[U+005B]", "…")
+        values = {"".join(p) for size in range(1, 3) for p in product(tokens, repeat=size)}
+        for before, after in product(sorted(values), repeat=2):
+            if before < after:
+                for pad in ("", "案" * 300):
+                    render = _diff_pair(pad + before + pad, pad + after + pad)
+                    for width in (200, 12):
+                        old, new = render(width).split(" -> ")
+                        self.assertNotEqual(old, new, (before, after, width))
+        # Canonically equivalent text looks the same without a mark.
+        self.assertEqual(_diff_pair("が", "か\u3099")(200), "が -> か[U+3099]")
+        # Invisible characters and canonically equivalent spellings, alone and combined: what
+        # is left after dropping everything invisible still differs.
+        tokens = ("가", "\u1100", "\u1161", "✅", "\ufe0f", "\u034f", "\u3164", "\u115f", "\u2800", "\U000e0101")
+        values = {"".join(p) for size in range(1, 3) for p in product(tokens, repeat=size)}
+        for before, after in product(sorted(values), repeat=2):
+            if before < after:
+                old, new = _diff_pair(before, after)(200).split(" -> ")
+                self.assertNotEqual(_visible(old), _visible(new), (before, after))
+        for before, after, shown in (
+            ("納品済✅", "納品済✅\ufe0f", "納品済✅ -> 納品済✅[U+FE0F]"),
+            ("가", "\u1100\u1161", "가 -> \u1100[U+1161]"),
+            # Changes that can be seen stay readable.
+            ("完了❤\ufe0f", "👩\u200d💻完了", "完了❤\ufe0f -> 👩\u200d💻完了"),
+            ("cafe", "cafe\u0301", "cafe -> cafe\u0301"),
+            ("\u1100\u1161", "나", "\u1100\u1161 -> 나"),
+        ):
+            self.assertEqual(_diff_pair(before, after)(200), shown)
+
+    def test_locked_message_claims_final_only_without_outgoing_transitions(self):
+        app, rows, _ = compile_and_parse_csv("件名,ステータス\nA,承認済\nB,完了\n".encode())
+        self.store.import_app(app, rows)
+        record = self.store.list_records(app.slug, status="承認済")[0]
+        with self.assertRaisesRegex(PermissionError, "^承認済のレコードは、この状態では編集できません。$"):
+            self.store.update_record(app.slug, record.id, {"title": "C"})
+
+    def test_listing_limit_counts_the_bytes_of_each_format(self):
+        s = self.store
+        s.create_app(AppSpec("memo", "メモ", [FieldSpec("a", "本文"), FieldSpec("b", '引用"')]))
+        for i in range(20):
+            s.create_record("memo", {"a": "案" * 60, "b": '"\n' * 40})
+
+        def listing():
+            return json.dumps([r.to_dict() for r in s.list_records("memo")], ensure_ascii=False).encode()
+
+        for response in (listing, *(lambda e=e: s.export_records_csv("memo", e) for e in ("utf-8", "utf-8-sig", "cp932"))):
+            s.listing_max_bytes = None
+            full = response()
+            s.listing_max_bytes = len(full)
+            self.assertEqual(response(), full)
+            s.listing_max_bytes -= 1
+            self.assertLess(len(response()), len(full))
 
     def test_intake_requires_explicit_single_use_review(self):
         s = self.store
@@ -379,17 +478,29 @@ class KumiBaseTests(unittest.TestCase):
                 if kind == "invoice":
                     self.assertIn("¥3,260", html)
                     self.assertIn("¥160", html)
-        self.assertIn("未承認", render_document_html(preset("稟議"), {"title": "x"}))
+        # An imported status has no history: that is stated, and is not a negative decision.
+        app, rows, _ = compile_and_parse_csv("件名,ステータス\n出張旅費,承認済\n備品,申請中\n".encode())
+        self.store.import_app(app, rows)
+        for imported in self.store.list_records(app.slug):
+            for kind in ("approval", "generic"):
+                html = render_document_html(
+                    app, imported, audit_events=self.store.list_audit_logs(app.slug, imported.id), template_kind=kind
+                )
+                self.assertIn(f"<td>{imported.status}</td>", html)
+                self.assertIn("承認履歴の記録はありません", html)
+                self.assertNotIn("未承認", html)
         quote = render_document_html(preset("quote"), {"amount": 180000, "tax": 18000, "total": 198000})
         self.assertIn("<th>消費税</th><td>¥18,000</td>", quote)
         self.assertIn("<th>税込合計</th><td>¥198,000</td>", quote)
 
     def test_demo_server_defaults_to_a_separate_database(self):
-        self.assertEqual(parse_args(["serve", "--demo"]).db, DEMO_DB)
+        for argv in (["serve", "--demo"], ["seed-demo"]):
+            self.assertEqual(parse_args(argv).db, DEMO_DB)
         self.assertNotEqual(DEMO_DB, DEFAULT_DB)
-        for argv in (["serve"], ["seed-demo"], ["import-csv", "a.csv"]):
+        for argv in (["serve"], ["import-csv", "a.csv"]):
             self.assertEqual(parse_args(argv).db, DEFAULT_DB)
-        for argv in (["--db", "x.db", "serve", "--demo"], ["serve", "--db", "x.db", "--demo"]):
+        for argv in (["--db", "x.db", "serve", "--demo"], ["serve", "--db", "x.db", "--demo"],
+                     ["--db", "x.db", "seed-demo"], ["seed-demo", "--db", "x.db"]):
             self.assertEqual(parse_args(argv).db, Path("x.db"))
 
     def test_seed_is_persistent_idempotent_and_exports_only_specs(self):
@@ -430,6 +541,13 @@ class KumiBaseTests(unittest.TestCase):
         # Each case took seconds with backtracking regexes or O(n^3) key dedup.
         colliding = ["a" + "".join(p) for p in product("!#$%&*+-./", repeat=4)][:2000]
         deals, inquiries = preset("案件"), preset("問い合わせ")
+        wide = AppSpec("wide", "多項目", [FieldSpec(f"f{i}", f"項目{i}") for i in range(5000)])
+        before = {f.key: "旧" for f in wide.fields}
+        after = {f.key: "新" for f in wide.fields}
+        started = time.perf_counter()
+        summary = _diff_summary(wide, before, after, after)
+        self.assertLess(time.perf_counter() - started, 0.1)  # Quadratic counting took 0.35 s.
+        self.assertRegex(summary, f"（ほか{5000 - summary.count('旧 -> 新')}項目の変更は省略）$")
         cases = {
             "currency digit run": lambda: extract_intake_draft(deals, "9" * 16384, llm_config=False),
             "labeled amount spaces": lambda: extract_intake_draft(

@@ -27,7 +27,8 @@ def _parser():
     server.add_argument("--port", type=int, default=8765)
     server.add_argument("--demo", action="store_true", help="Seed an empty workspace with synthetic data")
     server.add_argument("--role", choices=ROLES, help="Lock the workflow persona (default: switchable)")
-    commands.add_parser("seed-demo")
+    seed = commands.add_parser("seed-demo", help="Seed an empty workspace with synthetic data")
+    seed.add_argument("--db", type=Path, default=argparse.SUPPRESS, help=f"SQLite path (default: {DEMO_DB})")
     compile_cmd = commands.add_parser("compile")
     compile_cmd.add_argument("prompt")
     compile_cmd.add_argument("--save", action="store_true", help="Create the app in the workspace")
@@ -59,11 +60,13 @@ def _run(args):
         app = compile_app_from_prompt(args.prompt)
         if not args.save:
             return app.to_dict()
+    if args.command == "seed-demo":
+        from .api_service import seed_demo_file
+
+        return seed_demo_file(args.db)
     with KumiBaseStore(args.db) as store:
         if args.command == "compile":
             return store.create_app(app).to_dict()
-        if args.command == "seed-demo":
-            return store.seed_demo()
         if args.command == "import-csv":
             spec, rows, report = compile_and_parse_csv(
                 args.path.read_bytes(), app_name=args.name, app_slug=args.slug
@@ -90,7 +93,8 @@ def _run(args):
 def parse_args(argv=None):
     args = _parser().parse_args(argv)
     if args.db is None:
-        args.db = DEMO_DB if args.command == "serve" and args.demo else DEFAULT_DB
+        demo = args.command == "seed-demo" or (args.command == "serve" and args.demo)
+        args.db = DEMO_DB if demo else DEFAULT_DB
     return args
 
 

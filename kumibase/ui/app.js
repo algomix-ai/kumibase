@@ -4,8 +4,11 @@ const $ = selector => document.querySelector(selector);
 const API = '/api/kumibase/';
 const view = $('#view'), dialog = $('dialog');
 let workspace, role, page, noticeTimer, revision = 0;
-// Mirrors kumibase/store.py LOCKED_STATUSES and kumibase/intake.py LLM_CONFIDENCE.
+// Mirrors kumibase/store.py LOCKED_* and kumibase/intake.py LLM_CONFIDENCE.
 const LOCKED_STATUSES = ['確認済', '承認済'];
+const LOCKED_RETURNABLE = 'のレコードは編集できません。修正が必要な場合は差し戻し後に編集してください。';
+const LOCKED_FINAL = 'のレコードは確定済みのため編集できません。修正が必要な場合は、正しい内容で新しいレコードを作成してください。';
+const LOCKED_STATUS = 'のレコードは、この状態では編集できません。';
 const LLM_CONFIDENCE = 0.6;
 const DRAFTS = '下書き抽出';
 
@@ -92,12 +95,35 @@ function notify(message, bad = false) {
   clearTimeout(noticeTimer);
   noticeTimer = setTimeout(() => note.hidden = true, 4000);
 }
+// What a number field accepts, once halfWidth() has undone Japanese input: １２．５ and −3.
+const NUMBER = /^-?(\d+(\.\d*)?|\.\d+)(e[-+]?\d+)?$/i;
+function halfWidth(text) {
+  return text.replace(/[！-～]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)).replaceAll('−', '-').trim();
+}
+// Reduces a decimal literal to its significant digits and exponent: 1.50 and 15e-1 are equal.
+function decimal(text) {
+  const [, sign, whole, fraction = '', exponent = 0] = /^(-?)(\d*)\.?(\d*)(?:e([-+]?\d+))?$/i.exec(text);
+  const digits = (whole + fraction).replace(/^0+/, ''), kept = digits.replace(/0+$/, '');
+  return kept ? sign + kept + 'e' + (Number(exponent) - fraction.length + digits.length - kept.length) : '0';
+}
+function isExact(text) {
+  const value = Number(text);
+  return Number.isFinite(value) && decimal(text) === decimal(JSON.stringify(value));
+}
+// Returns what JSON.stringify sends as exactly this number, or undefined if nothing does.
+function exactNumber(text) {
+  const value = Number(text);
+  if (/^-?\d+$/.test(text) && !Number.isSafeInteger(value) && JSON.rawJSON) return JSON.rawJSON(String(BigInt(text)));
+  return isExact(text) ? value : undefined;
+}
 async function api(route, data, method = data ? 'POST' : 'GET') {
   const response = await fetch(API + route, {
     method, headers: {'Content-Type': 'application/json'},
     body: data ? JSON.stringify(role ? {...data, role} : data) : undefined,
   });
-  const result = await response.json();
+  // An integer that a JavaScript number would round is kept as its digits, in a string.
+  const result = JSON.parse(await response.text(), (key, value, context) =>
+    typeof value === 'number' && context?.source && !isExact(context.source) ? context.source : value);
   if (!response.ok) throw Error(result.error || '通信に失敗しました');
   return result;
 }
@@ -124,16 +150,34 @@ function display(f, value) {
   if (typeof value === 'boolean') return value ? 'はい' : 'いいえ';
   if (Array.isArray(value)) return value.join('、');
   if (f.type === 'currency' || (f.type === 'formula' && ['tax','total'].includes(f.key))) {
-    return '¥' + Number(value).toLocaleString('ja-JP');
+    // Group only the integer digits: toLocaleString() on the whole value rounds its decimals.
+    const text = String(value);
+    return '¥' + (text.includes('e+') ? value.toLocaleString('ja-JP') : text.replace(/\d+/, n => BigInt(n).toLocaleString('ja-JP')));
   }
   return String(value);
 }
 
-async function editor(spec, data = {}, draft) {
+// type=email and type=url refuse or rewrite values that kumibase/models.py accepts, such as
+// 経理@example.jp, and one such field would block saving all others. Use text inputs with
+// patterns that refuse only what the server refuses too.
+const ADDRESSES = {
+  email: ['[^@]+@[^@]+[.][^@]+', '例　name@example.jp'],
+  url: ['.*[Hh][Tt][Tt][Pp][Ss]?://.+', '例　https://example.jp/'],
+};
+const INEXACT = 'この数値は桁数が多く、正確に保存できません。桁数を減らして入力してください。';
+const NOT_NUMBER = '数値を入力してください。使えるのは数字、マイナス記号、小数点、指数（e）です。桁区切りのカンマは使えません。';
+
+// Controls normalise what they are given: a one-line input drops line breaks, a textarea
+// rewrites CRLF, a multiple select reorders. So values() leaves out each stored value whose
+// control was not changed, and the server keeps it as it is.
+// changes() also leaves out untouched fields that have no stored value.
+// Pass a record's own lookup_display as labels: the target listing may hold shortened text.
+async function editor(spec, data = {}, draft, labels = {}) {
   const fields = el('div', 'fields'), readers = [];
   const targets = new Map();
   for (const f of spec.fields) {
-    const v = Object.hasOwn(data, f.key) ? data[f.key] : null;
+    const stored = Object.hasOwn(data, f.key), v = stored ? data[f.key] : null;
+    const numeric = ['currency','number'].includes(f.type), address = ADDRESSES[f.type];
     if (f.type === 'status') continue;
     if (f.type === 'formula') {
       fields.append(el('label', '', f.label + ' ・ 自動計算', el('output', '', v == null ? '保存時に計算' : display(f, v))));
@@ -142,7 +186,7 @@ async function editor(spec, data = {}, draft) {
     let control;
     if (f.type === 'lookup') {
       if (!targets.has(f.lookup_app)) targets.set(f.lookup_app, await api('apps/' + f.lookup_app + '/records'));
-      const choices = targets.get(f.lookup_app).map(r => [r.id, r.data[f.lookup_field] || '#' + r.id]);
+      const choices = targets.get(f.lookup_app).map(r => [r.id, (r.id === v && labels[f.key]) || r.data[f.lookup_field] || '#' + r.id]);
       control = select([['', '選択してください'], ...choices], v);
     } else if (f.type === 'multiselect') {
       control = select(f.options);
@@ -154,27 +198,59 @@ async function editor(spec, data = {}, draft) {
       control = input('', 'checkbox');
       control.checked = !!v;
     } else {
-      control = input('', f.type === 'currency' ? 'number' : f.type, v ?? '');
-      control.step = 'any';
+      const multiline = f.type === 'text' && /[\r\n]/.test(v ?? '');
+      control = input('', multiline ? 'textarea' : numeric || address ? 'text' : f.type, v ?? '');
+      if (address) {
+        [control.pattern, control.title] = address;
+        control.inputMode = f.type;
+        control.autocapitalize = 'none';
+      }
+      if (numeric) {
+        // Not type=number: its arrow keys, wheel and spinner round the value before it can be checked.
+        // The decimal keypad of iOS, the only system with this property, has no minus key.
+        if (!CSS.supports('-webkit-touch-callout', 'none')) control.inputMode = 'decimal';
+        control.oninput = () => control.setCustomValidity('');
+      }
     }
     control.required = f.required && f.type !== 'checkbox';
-    const box = el('label', f.type === 'textarea' ? 'wide' : '', f.label + (f.required ? ' *' : ''), control);
+    const box = el('label', control.type === 'textarea' ? 'wide' : '', f.label + (f.required ? ' *' : ''), control);
     if (draft && Object.hasOwn(draft.field_confidence, f.key)) {
       // Scores are source markers, not probabilities, so never show them as percentages.
       const source = draft.field_confidence[f.key] === LLM_CONFIDENCE ? 'LLM候補' : 'ルール抽出';
       box.append(el('small', 'evidence', source + ' ・ 根拠: ' + draft.evidence_snippets[f.key]));
     }
     fields.append(box);
-    readers.push(() => {
-      let value = control.value;
-      if (control.multiple) value = Array.from(control.selectedOptions, o => o.value);
-      else if (f.type === 'checkbox') value = control.checked;
-      else if (value === '') value = null;
-      else if (['currency','number','lookup'].includes(f.type)) value = Number(value);
-      return [f.key, value];
-    });
+    const text = () => numeric ? halfWidth(control.value) : address ? control.value.trim() : control.value;
+    const refuse = message => {
+      control.setCustomValidity(message);
+      control.reportValidity();
+      throw Error(f.label + '：' + message);
+    };
+    const read = () => {
+      if (control.multiple) return Array.from(control.selectedOptions, o => o.value);
+      if (f.type === 'checkbox') return control.checked;
+      // The browser's own check for required fields lets spaces through.
+      if (numeric && control.value && (text() ? !NUMBER.test(text()) : f.required)) refuse(NOT_NUMBER);
+      if (text() === '') return null;
+      if (f.type === 'lookup') return Number(control.value);
+      if (numeric) {
+        const value = exactNumber(text());
+        return value === undefined ? refuse(INEXACT) : value;
+      }
+      // A textarea reports every line break as LF. Restore the stored kind unless it was mixed.
+      const breaks = new Set(control.type === 'textarea' && v ? v.match(/\r\n|\r|\n/g) : []);
+      return breaks.size === 1 ? control.value.replaceAll('\n', [...breaks][0]) : text();
+    };
+    // Compares numbers by their digits: as JavaScript numbers, different ones can be equal.
+    const state = () => {
+      if (!numeric || text() === '') return JSON.stringify(read());
+      return NUMBER.test(text()) ? decimal(text()) : JSON.stringify(text());
+    };
+    const initial = state();
+    readers.push({key: f.key, stored, read, changed: () => state() !== initial});
   }
-  return {fields, values: () => Object.fromEntries(readers.map(read => read()))};
+  const collect = keep => Object.fromEntries(readers.filter(keep).map(r => [r.key, r.read()]));
+  return {fields, values: () => collect(r => !r.stored || r.changed()), changes: () => collect(r => r.changed())};
 }
 
 async function publicForm() {
@@ -387,7 +463,7 @@ function manageForms(spec) {
 async function detail(spec, id, tab = 'コメント') {
   const body = modal(spec.name + '　#' + id, true);
   const path = 'apps/' + spec.slug + '/records/' + id;
-  const {record, comments, audit} = await api(path);
+  const {record, comments, audit, history_omitted: omitted} = await api(path);
   async function save(suffix, data, method) {
     await api(path + suffix, data, method);
     await refresh();
@@ -419,7 +495,7 @@ async function detail(spec, id, tab = 'コメント') {
       $('#top select').value = role;
     })), comment, actions));
   }
-  const edit = await editor(spec, record.data);
+  const edit = await editor(spec, record.data, undefined, record.lookup_display);
   const docs = el('div','row prints','A4');
   for (const [kind,label] of Object.entries({quote:'見積書',invoice:'請求書',approval:'稟議書',generic:'帳票印刷'})) {
     docs.append(link(label + ' ↗', API + path + '/document?kind=' + kind, true));
@@ -429,6 +505,8 @@ async function detail(spec, id, tab = 'コメント') {
     const discussion = selected === 'コメント';
     tabs.replaceChildren(...['コメント','監査ログ'].map(t => btn(t, () => history(t), t === selected ? 'active' : '')));
     log.replaceChildren();
+    const older = discussion ? omitted.comments : omitted.audit;
+    if (older) log.append(el('p', 'hint', '容量の都合により、古い' + selected + older.toLocaleString() + '件を省略しています。'));
     for (const item of discussion ? comments : audit) {
       const stamp = new Date(item.created_at).toLocaleString('ja-JP');
       const text = discussion ? item.body : [item.action, item.from_status, item.to_status, item.comment].filter(Boolean).join(' ・ ');
@@ -441,12 +519,14 @@ async function detail(spec, id, tab = 'コメント') {
     }
   }
   history(tab);
-  const changes = form('変更を保存', () => save('', {data: edit.values()}, 'PATCH'), edit.fields);
+  const changes = form('変更を保存', () => save('', {data: edit.changes()}, 'PATCH'), edit.fields);
   if (spec.workflow && LOCKED_STATUSES.includes(record.status)) {
     // The server rejects these edits too; keep the drawer read-only to match.
     for (const control of changes.elements) control.disabled = true;
     changes.onsubmit = event => event.preventDefault();
-    changes.prepend(el('p', 'hint locked', '確認済・承認済のため編集できません（差し戻し後に編集できます）'));
+    const targets = spec.workflow.transitions.filter(t => t.from_status === record.status).map(t => t.to_status);
+    const reason = targets.includes('差し戻し') ? LOCKED_RETURNABLE : targets.length ? LOCKED_STATUS : LOCKED_FINAL;
+    changes.prepend(el('p', 'hint locked', record.status + reason));
   }
   body.append(changes, docs, tabs, log);
 }

@@ -101,8 +101,9 @@ def render_document_html(
         # Internal approval state is not printed on documents sent to customers.
         approvals = ""
     else:
+        # Imported records can be approved without any history, so its absence says nothing about approval.
         approvals = f"""
-<h2>承認履歴</h2><section>{"".join(stamps) or "未承認"}</section>"""
+<h2>承認履歴</h2><section>{"".join(stamps) or "KumiBase に承認履歴の記録はありません"}</section>"""
     return f"""<!doctype html>
 <html lang="ja"><head><meta charset="utf-8"><title>{_text(title)}</title><style>{_STYLE}</style></head>
 <body><header><div><h1>{_text(title)}</h1>{_text(app_spec.name)} № {_text(record.get("id"))}</div>

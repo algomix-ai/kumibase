@@ -9,7 +9,7 @@ import tarfile
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 DIST = f"kumibase-{VERSION}"
 INFO = f"{DIST}.dist-info"
 MODULES = ("__init__", "cli", "compiler", "documents", "formula", "intake", "models", "store", "api_service", "server")

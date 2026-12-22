@@ -7,10 +7,11 @@ import json
 import re
 import secrets
 import sqlite3
+import unicodedata
 from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timezone
-from functools import wraps
+from functools import cache, wraps
 from itertools import islice
 from pathlib import Path
 
@@ -86,30 +87,160 @@ def _write(method):
 
 
 LOCKED_STATUSES = ("確認済", "承認済")
-_LOCKED = "確認済・承認済のレコードは編集できません。修正が必要な場合は差し戻し後に編集してください。"
+# The drawer hint in kumibase/ui/app.js shows the same sentences.
+LOCKED_RETURNABLE = "のレコードは編集できません。修正が必要な場合は差し戻し後に編集してください。"
+LOCKED_FINAL = (
+    "のレコードは確定済みのため編集できません。修正が必要な場合は、正しい内容で新しいレコードを作成してください。"
+)
+LOCKED_STATUS = "のレコードは、この状態では編集できません。"
 _DIFF_LIMIT = 500
+# Characters shown per value, longest first: the first size that fits every changed field wins.
+_DIFF_WIDTHS = (200, 100, 60, 30, 12)
+_MARKS = {" ": "␣", "\n": "⏎", "\r": "␍", "\t": "⇥"}
 
 
-def _diff_value(value):
+def _shorten(value, limit):
+    if isinstance(value, str) and len(value) > limit:
+        return value[: limit - 1] + "…"
+    if isinstance(value, list):
+        kept, size = [], 0
+        for item in value:
+            size += len(item) + 1
+            if size > limit:
+                return [*kept, "…"]
+            kept.append(item)
+    return value
+
+
+def _clip(text, limit):
+    """Keep both ends, where two differing spans are known to differ."""
+    if len(text) <= limit:
+        return text
+    tail = (limit - 1) // 2
+    return text[: limit - 1 - tail] + "…" + text[-tail:]
+
+
+def _mark(char):
+    return _MARKS.get(char) or f"[U+{ord(char):04X}]"
+
+
+# Printable according to Python, but drawn as nothing or as a blank: the default-ignorable
+# characters (variation selectors, fillers, U+034F) and blank-looking letters and symbols.
+_BLANK = re.compile(
+    r"[\u034F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u2800\u3164\uFE00-\uFE0F\uFFA0"
+    r"\U00013441\U00013442\U00016FE4\U0001D159\U000E0000-\U000E0FFF]"
+)
+
+
+def _is_invisible(char):
+    return char.isspace() or not char.isprintable() or bool(_BLANK.match(char))
+
+
+def _visible(text):
+    # Canonically equivalent text, such as が and か + U+3099, looks the same too.
+    return _nfc("".join(c for c in text if not _is_invisible(c)))
+
+
+def _nfc(text):
+    return unicodedata.normalize("NFC", text)
+
+
+def _is_hidden(char, previous):
+    """Whether a character is invisible or has a canonically equivalent spelling here."""
+    return (
+        _is_invisible(char)
+        or unicodedata.combining(char)
+        or _nfc(char) != char
+        or _nfc(previous + char) != _nfc(previous) + char  # e.g. U+1161 after U+1100
+    )
+
+
+# Literal text that looks like the notation is itself marked, so every rendering
+# can be decoded to exactly one text: different texts never render the same.
+_NOTATION = r"[␣⏎␍⇥]|\[(?=U\+)"
+_ALWAYS_MARKED = re.compile(_NOTATION)
+_USUALLY_MARKED = re.compile(r"\s{2,}|[^\S \u3000]|" + _NOTATION)
+
+
+def _reveal(text, every):
+    """Mark notable whitespace, or with every=True each character that is hard to see."""
+    if every:
+        literal = {m.start() for m in _ALWAYS_MARKED.finditer(text)}
+        return "".join(
+            _mark(c) if i in literal or _is_hidden(c, text[i - 1] if i else "") else c for i, c in enumerate(text)
+        )
+    return _USUALLY_MARKED.sub(lambda m: "".join(map(_mark, m[0])), text)
+
+
+def _diff_text(value):
     if value is None or value == "" or value == []:
         return "（空）"
     if isinstance(value, bool):
         return "はい" if value else "いいえ"
     if isinstance(value, list):
-        value = "、".join(str(v) for v in value)
-    text = " ".join(str(value).split())
-    return text if len(text) <= 40 else text[:39] + "…"
+        return "、".join(str(v) for v in value)
+    return str(value)
+
+
+def _diff_pair(before, after):
+    """Return a function rendering both values around the span where they differ."""
+    old, new = _diff_text(before), _diff_text(after)
+    if old == new:  # e.g. the literal text "（空）" replaced by an empty value
+        old, new = _json(before), _json(after)
+    shortest = min(len(old), len(new))
+    head = next((i for i in range(shortest) if old[i] != new[i]), shortest)
+    tail = next((i for i in range(shortest - head) if old[-1 - i] != new[-1 - i]), shortest - head)
+    spans = [text[head : len(text) - tail] for text in (old, new)]
+
+    def render(width):
+        if max(len(old), len(new)) <= width:
+            sides = [old, new]
+        else:
+            room = width * 3 // 4
+            context = (width - min(room, max(map(len, spans)))) // 2
+            left, right = old[:head], old[len(old) - tail :]
+            if len(left) > context:
+                left = "…" + left[-context:]
+            if len(right) > context:
+                right = right[:context] + "…"
+            sides = [left + _clip(span, room) + right for span in spans]
+        # Sides that look alike, or look empty, need every hidden character marked.
+        looks = [_visible(side) for side in sides]
+        every = looks[0] == looks[1] or not all(looks)
+        return " -> ".join(_reveal(side, every) for side in sides)
+
+    return render
 
 
 def _diff_summary(app, before, after, keys):
     labels = {f.key: f.label for f in app.fields}
-    changes = [
-        f"{labels.get(k, k)}: {_diff_value(before.get(k))} -> {_diff_value(after.get(k))}"
+    blank = (None, "", [])
+    changed = [
+        k
         for k in keys
-        if before.get(k) != after.get(k)
+        if before.get(k) != after.get(k) and not (before.get(k) in blank and after.get(k) in blank)
     ]
-    summary = "; ".join(changes) or "変更なし"
-    return summary if len(summary) <= _DIFF_LIMIT else summary[: _DIFF_LIMIT - 1] + "…"
+    if not changed:
+        return "変更なし"
+    renderer = cache(lambda k: _diff_pair(before.get(k), after.get(k)))
+    for width in _DIFF_WIDTHS:
+        # Stop at the first entry that does not fit, so no width renders every field.
+        entries, room = [], _DIFF_LIMIT
+        for k in changed:
+            entry = f"{_clip(labels.get(k, k), 60)}: {renderer(k)(width)}"
+            room -= len(entry) + (2 if entries else 0)
+            if room < 0:
+                break
+            entries.append(entry)
+        else:
+            return "; ".join(entries)
+    # Too many fields even at the smallest width: list whole entries and count the rest.
+    # One entry always fits with the note; making room for it drops at most a few.
+    while True:
+        summary = "; ".join(entries) + f"（ほか{len(changed) - len(entries)}項目の変更は省略）"
+        if len(summary) <= _DIFF_LIMIT or len(entries) == 1:
+            return summary
+        entries.pop()
 
 
 def _csv_cell(value):
@@ -122,6 +253,11 @@ def _csv_cell(value):
 
 
 class KumiBaseStore:
+    # Listings and CSV exports whose own encoding is larger than this have long values
+    # shortened to listing_text_limit characters. None (the local default) never shortens.
+    listing_max_bytes = None
+    listing_text_limit = 50
+
     def __init__(self, db_path: str | Path):
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(db_path)
@@ -246,7 +382,9 @@ class KumiBaseStore:
     @staticmethod
     def _check_unlocked(app, record):
         if app.workflow and record.status in LOCKED_STATUSES:
-            raise PermissionError(_LOCKED)
+            targets = {t.to_status for t in app.workflow.transitions if t.from_status == record.status}
+            reason = LOCKED_RETURNABLE if "差し戻し" in targets else LOCKED_STATUS if targets else LOCKED_FINAL
+            raise PermissionError(record.status + reason)
 
     @staticmethod
     def _inputs(app, data):
@@ -330,15 +468,38 @@ class KumiBaseStore:
             app, self._one("SELECT * FROM records WHERE app_slug=? AND id=?", app_slug, record_id)
         )
 
-    def list_records(self, app_slug, *, status=None, search="", limit=None, offset=0):
-        app = self.get_app(app_slug)
-        if offset < 0 or (limit is not None and limit < 0):
-            raise ValueError("Invalid page")
+    def _bounded(self, records, measure, size=0):
+        """Collect a listing, shortening every record once its response outgrows the limit.
+
+        measure(record) is the number of bytes the record adds to the response and size
+        what precedes the first one. At most the limit plus one record is held in full.
+        """
+        limit = self.listing_max_bytes
+        if limit is None:
+            return list(records)
+
+        def shorten(record):
+            for values in (record.data, record.lookup_display):
+                values.update({k: _shorten(v, self.listing_text_limit) for k, v in values.items()})
+
+        page = []
+        for record in records:
+            page.append(record)
+            if size > limit:
+                shorten(record)
+                continue
+            size += measure(record)
+            if size > limit:
+                for item in page:
+                    shorten(item)
+        return page
+
+    def _select_records(self, app, status=None, search="", limit=None, offset=0):
         sql = "SELECT * FROM records WHERE app_slug=? AND (? IS NULL OR status=?) ORDER BY id DESC"
-        args = (app_slug, status, status)
+        args = (app.slug, status, status)
         if not search:
             rows = self.db.execute(sql + " LIMIT ? OFFSET ?", (*args, -1 if limit is None else limit, offset))
-            return [self._record(app, row) for row in rows]
+            return (self._record(app, row) for row in rows)
         # Search displayed values, including current lookup labels, before pagination.
         needle = search.casefold()
         records = (self._record(app, row) for row in self.db.execute(sql, args))
@@ -347,7 +508,17 @@ class KumiBaseStore:
             for r in records
             if any(needle in str(v).casefold() for v in {**r.data, **r.lookup_display}.values())
         )
-        return list(islice(matches, offset, None if limit is None else offset + limit))
+        return islice(matches, offset, None if limit is None else offset + limit)
+
+    def list_records(self, app_slug, *, status=None, search="", limit=None, offset=0):
+        app = self.get_app(app_slug)
+        if offset < 0 or (limit is not None and limit < 0):
+            raise ValueError("Invalid page")
+        # As a JSON array: each record plus ", ", and the brackets instead of the last one.
+        return self._bounded(
+            self._select_records(app, status, search, limit, offset),
+            lambda record: len(_json(record.to_dict()).encode()) + 2,
+        )
 
     def summary(self, app_slug):
         app = self.get_app(app_slug)
@@ -555,17 +726,25 @@ class KumiBaseStore:
         if encoding not in ("cp932", "utf-8-sig", "utf-8"):
             raise ValueError("Unsupported CSV encoding")
         app = self.get_app(app_slug)
-        stream = io.StringIO(newline="")
-        writer = csv.writer(stream)
         status = app.workflow and not any(f.type == "status" for f in app.fields)
-        writer.writerow([_csv_cell(f.label) for f in app.fields] + (["ステータス"] if status else []))
-        for record in self.list_records(app_slug):
+
+        def line(cells):
+            stream = io.StringIO(newline="")
+            csv.writer(stream).writerow(map(_csv_cell, cells))
+            return stream.getvalue()
+
+        def row(record):
             values = {**record.data, **record.lookup_display}
-            writer.writerow(
-                [_csv_cell(values.get(f.key)) for f in app.fields]
-                + ([_csv_cell(record.status)] if status else [])
-            )
-        return stream.getvalue().encode(encoding)
+            return line([values.get(f.key) for f in app.fields] + ([record.status] if status else []))
+
+        def size(text):
+            # Only measured here. Unencodable text is reported when the result is encoded.
+            return len(text.encode("cp932" if encoding == "cp932" else "utf-8", "replace"))
+
+        header = line([f.label for f in app.fields] + (["ステータス"] if status else []))
+        start = size(header) + (3 if encoding == "utf-8-sig" else 0)
+        records = self._bounded(self._select_records(app), lambda record: size(row(record)), start)
+        return "".join([header, *map(row, records)]).encode(encoding)
 
     def export_workspace_spec(self):
         return {"schema_version": 1, "apps": [app.to_dict() for app in self.list_apps()]}
