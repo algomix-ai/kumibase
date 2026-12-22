@@ -37,6 +37,17 @@ def _require(condition, message):
         raise ValueError(message)
 
 
+def _has_space(value):
+    return any(map(str.isspace, value))
+
+
+def _is_email(value):
+    # Same as fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+"), which backtracks quadratically
+    # on "a@" + "." * n + "@". The domain needs a dot with a character on each side.
+    local, _, domain = value.partition("@")
+    return bool(local) and "@" not in domain and "." in domain[1:-1] and not _has_space(value)
+
+
 def _decode(kind, value):
     origin = get_origin(kind)
     if origin is UnionType:  # optional nested models
@@ -140,10 +151,10 @@ class FieldSpec(_Model):
         elif self.type == "date":
             valid = date.fromisoformat(value).isoformat() == value
         elif self.type == "email":
-            valid = re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value)
+            valid = _is_email(value)
         elif self.type == "url":
             url = urlsplit(value)
-            valid = url.scheme in ("http", "https") and url.hostname and not re.search(r"\s", value)
+            valid = url.scheme in ("http", "https") and url.hostname and not _has_space(value)
         else:
             valid = self.type in ("text", "textarea")
         _require(valid, f"Invalid value: {self.key}")

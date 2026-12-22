@@ -147,10 +147,21 @@ def _proposal(instruction, payload, config):
         return None
 
 
+# Every unbounded leading run may only start where the run itself starts. A match
+# starting mid-run implies one at the run start, so results are unchanged, but
+# search() no longer rescans the run from each offset (quadratic on long input).
 _DATE = re.compile(r"(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})日?")
-_AMOUNT = re.compile(r"[¥￥]?\s*([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(万)?円?")
-_EMAIL = re.compile(r"[^\s@,、:：]+@[^\s@,、:：]+\.[^\s@,、。]+")
+_AMOUNT = re.compile(r"(?:[¥￥]|(?<!\s))\s*([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(万)?円?")
+_EMAIL = re.compile(r"(?<![^\s@,、:：])[^\s@,、:：]+@[^\s@,、:：]+\.[^\s@,、。]+")
 _URL = re.compile(r"https?://[^\s、。]+")
+MAX_CSV_COLUMNS = 500
+
+
+def _whole(pattern, value):
+    # Equivalent to fullmatch for these greedy patterns, but fullmatch retries
+    # every "." of a long domain against the end anchor.
+    match = pattern.match(value)
+    return match is not None and match.end() == len(value)
 _CHECK = {
     "true": True,
     "yes": True,
@@ -208,20 +219,31 @@ _LABELS = {
 }
 
 
-def _key(label, used):
+def _key(label, used, counters=None):
+    """Return a key not in the set/dict `used`.
+
+    Callers that always add the result to `used` pass a shared `counters` dict:
+    suffixes below a base's counter are already taken, so each base resumes
+    there instead of rescanning from 2 (quadratic on colliding labels).
+    """
     base = _LABELS.get(label, re.sub("[^a-z0-9]+", "_", label.lower()).strip("_"))
     if not base or not base[0].isalpha():
         base = f"field_{len(used) + 1}"
     key = base
-    i = 2
-    while key in used:
+    i = counters.get(base, 2) if counters is not None else 2
+    if key in used:
         key = f"{base}_{i}"
+        while key in used:
+            i += 1
+            key = f"{base}_{i}"
         i += 1
+    if counters is not None:
+        counters[base] = i
     return key
 
 
-def _infer(label, values):
-    name = label.lower()
+def _hint(name):
+    """Type suggested by the header alone, or None."""
     if name in ("ステータス", "状態", "status", "進捗"):
         return "status"
     if re.search("電話|郵便|コード|phone|zip|code|番号|^id$", name):
@@ -238,10 +260,14 @@ def _infer(label, values):
         return "checkbox"
     if re.search("数値|数量|個数|在庫数|人数|件数|quantity|count|number", name):
         return "number"
+    return None
+
+
+def _by_values(name, values):
     if values:
         if all(_DATE.fullmatch(v) for v in values):
             return "date"
-        if all(_EMAIL.fullmatch(v) for v in values):
+        if all(_whole(_EMAIL, v) for v in values):
             return "email"
         if all(_URL.fullmatch(v) for v in values):
             return "url"
@@ -256,6 +282,63 @@ def _infer(label, values):
         ):
             return "select"
     return "text"
+
+
+def _infer(label, values):
+    name = label.lower()
+    return _hint(name) or _by_values(name, values)
+
+
+_TYPED = {"currency", "number", "date", "email", "url", "checkbox"}
+_TYPE_NAMES = {
+    "currency": "金額",
+    "number": "数値",
+    "date": "日付",
+    "email": "メール",
+    "url": "URL",
+    "checkbox": "チェック",
+}
+
+
+def _nonconforming(kind, values):
+    """Return the first value that does not import as `kind`, or None."""
+    spec = FieldSpec("value", "value", kind)
+    for value in values:
+        try:
+            spec.validate(_normalize(kind, value))
+        except ValueError:
+            return value
+    return None
+
+
+def _field_items(text):
+    """Same as re.split(r"[,、，;\\n]|\\s+and\\s+", text), in linear time.
+
+    The regex rescans the remaining whitespace from every offset after a
+    newline (quadratic on " \\n" * n). A whitespace run ends at the same place
+    from any offset, so compute it once per run.
+    """
+    items, start, i, run_end, n = [], 0, 0, 0, len(text)
+    while i < n:
+        if text[i] in ",、，;\n":
+            items.append(text[start:i])
+            i = start = i + 1
+            continue
+        if text[i].isspace():
+            if run_end <= i:
+                run_end = i
+                while run_end < n and text[run_end].isspace():
+                    run_end += 1
+            if text.startswith("and", run_end) and run_end + 3 < n and text[run_end + 3].isspace():
+                items.append(text[start:i])
+                i = run_end + 3
+                while i < n and text[i].isspace():
+                    i += 1
+                start = i
+                continue
+        i += 1
+    items.append(text[start:])
+    return items
 
 
 def compile_app_from_prompt(prompt: str, *, llm_config=None) -> AppSpec:
@@ -285,8 +368,12 @@ def compile_app_from_prompt(prompt: str, *, llm_config=None) -> AppSpec:
         app.workflow = approval_workflow()
     if extra:
         fields = {} if app.slug == "custom" else app.field_map
-        for item in re.split(r"[,、，;\n]|\s+and\s+", extra[1]):
+        labels = {f.label for f in fields.values()}
+        counters = {}
+        for item in _field_items(extra[1]):
             label = re.sub(r"(?:を追加|を管理|が必要|を含む).*$", "", item.strip().strip("。."))
+            if not label:
+                continue
             match = re.fullmatch(r"(.+?)[(（:：]\s*(\w+)[)）]?", label)
             kind = _infer(label, [])
             if match:
@@ -303,13 +390,14 @@ def compile_app_from_prompt(prompt: str, *, llm_config=None) -> AppSpec:
                     "checkbox",
                 ):
                     kind = match[2].lower()
-            if not label or any(f.label == label for f in fields.values()) or kind == "status":
+            if not label or label in labels or kind == "status":
                 continue
             key = _key(label, set())
             if key in fields and not key.startswith("field_"):
                 continue
-            key = _key(label, fields)
+            key = _key(label, fields, counters)
             fields[key] = FieldSpec(key, label, kind)
+            labels.add(label)
         if fields:
             app.fields = list(fields.values())
     candidate = _proposal(
@@ -327,6 +415,15 @@ def compile_app_from_prompt(prompt: str, *, llm_config=None) -> AppSpec:
 
 
 _SYSTEM = {"レコード番号", "作成日時", "更新日時", "作成者", "更新者"}
+_SUBTABLE = "レコードの開始行"
+
+
+class CSVImportError(ValueError):
+    """A CSV problem whose Japanese message is safe to show to the importer."""
+
+
+def _clip(value, limit=30):
+    return value if len(value) <= limit else value[: limit - 1] + "…"
 
 
 def compile_and_parse_csv(
@@ -337,23 +434,68 @@ def compile_and_parse_csv(
         source = raw_bytes.decode(encoding)
     except UnicodeDecodeError:
         encoding = "cp932"
-        source = raw_bytes.decode(encoding)
+        try:
+            source = raw_bytes.decode(encoding)
+        except UnicodeDecodeError:
+            raise CSVImportError("文字コードを判別できません。UTF-8 または Shift-JIS の CSV を指定してください。") from None
     reader = csv.reader(io.StringIO(source, newline=""), strict=True)
-    headers = [h.strip() for h in next(reader, [])]
-    if not headers or not all(headers) or len(set(headers)) != len(headers):
-        raise ValueError("Missing or duplicate CSV headers")
-    rows = [row for row in reader if any(row)]
-    if any(len(row) != len(headers) for row in rows):
-        raise ValueError("CSV row width mismatch")
-    fields, normalized, workflow = [], [{} for _ in rows], None
-    mapping = {}
+    # Row numbers count CSV records as spreadsheets do: the header is row 1.
+    rows, numbers = [], []
+    try:
+        headers = [h.strip() for h in next(reader, [])]
+        if len(headers) > MAX_CSV_COLUMNS:
+            raise CSVImportError(f"列が多すぎます（{len(headers)}列、上限{MAX_CSV_COLUMNS}列）。")
+        if not any(headers):
+            raise CSVImportError("1行目にヘッダー行が必要です。")
+        if _SUBTABLE in headers:
+            raise CSVImportError(
+                "サブテーブルを含む kintone CSV（レコードの開始行列）は未対応です。"
+                "サブテーブル列を除いて書き出してください。"
+            )
+        seen = set()
+        for index, header in enumerate(headers, 1):
+            if not header:
+                raise CSVImportError(f"1行目の{index}列目のヘッダーが空です。")
+            if header in seen:
+                raise CSVImportError(f"ヘッダー「{_clip(header)}」が重複しています。")
+            seen.add(header)
+        for number, row in enumerate(reader, 2):
+            if not any(row):
+                continue
+            if len(row) != len(headers):
+                raise CSVImportError(
+                    f"{number}行目の列数（{len(row)}列）がヘッダー（{len(headers)}列）と一致しません。"
+                )
+            rows.append(row)
+            numbers.append(number)
+    except csv.Error:
+        raise CSVImportError(
+            f"CSV の書式が正しくありません（{reader.line_num}行目付近）。引用符の閉じ忘れなどを確認してください。"
+        ) from None
+    fields, normalized, workflow, warnings = [], [{} for _ in rows], None, []
+    mapping, used, counters = {}, set(), {}
     for index, label in enumerate(headers):
         if label in _SYSTEM:
             continue
         values = [row[index].strip() for row in rows if row[index].strip()]
-        key = _key(label, mapping.values())
+        key = _key(label, used, counters)
+        used.add(key)
         mapping[label] = key
         kind = _infer(label, values)
+        if kind in _TYPED and values:
+            # A header hint is only a guess. Keep every cell instead of rejecting the file.
+            bad = _nonconforming(kind, values)
+            if bad is not None:
+                fallback = _by_values(label.lower(), values)
+                if fallback in _TYPED and _nonconforming(fallback, values) is not None:
+                    fallback = "text"
+                number = next(n for row, n in zip(rows, numbers) if row[index].strip() == bad)
+                warnings.append(
+                    f"列「{_clip(label)}」は{number}行目の値「{_clip(bad)}」が{_TYPE_NAMES[kind]}として"
+                    f"読めないため、{_TYPE_NAMES.get(fallback, '選択肢' if fallback == 'select' else 'テキスト')}"
+                    "として取り込みます。"
+                )
+                kind = fallback
         options = list(dict.fromkeys(values)) if kind in ("select", "status") else []
         if kind == "status":
             standard = approval_workflow()
@@ -380,11 +522,14 @@ def compile_and_parse_csv(
                 value = _normalize(kind, raw if kind == "text" else raw.strip())
                 spec.validate(value)
                 data[key] = value
+    if not fields:
+        raise CSVImportError("取り込める列がありません（システム列のみです）。")
     app = AppSpec(app_slug or "imported", app_name or "CSV取込", fields, workflow)
     report = {
         "encoding": encoding,
         "row_count": len(rows),
         "column_map": mapping,
         "skipped_columns": [h for h in headers if h in _SYSTEM],
+        "warnings": warnings,
     }
     return app, normalized, report

@@ -89,10 +89,22 @@ def render_document_html(
         stamps.append(f"""<article><b>{_text(event.get("to_status"))}</b><br>
             {_text(event.get("actor"))}<br>{_text(event.get("created_at"))}<br>
             {_text(event.get("comment"))}</article>""")
-    taxes = _tax_table(data) if kind in ("invoice", "quote") else ""
+    customer_facing = kind in ("invoice", "quote")
+    taxes = _tax_table(data) if customer_facing else ""
+    issuer = [_text(v) for v in (company, profile.get("address")) if v]
+    if customer_facing:
+        # Never let a preview pass for a Qualified Invoice without a registration number.
+        issuer.append(
+            f"適格請求書登録番号　{_text(registration)}" if registration
+            else "※適格請求書（インボイス）未対応の参考帳票です"
+        )
+        # Internal approval state is not printed on documents sent to customers.
+        approvals = ""
+    else:
+        approvals = f"""
+<h2>承認履歴</h2><section>{"".join(stamps) or "未承認"}</section>"""
     return f"""<!doctype html>
 <html lang="ja"><head><meta charset="utf-8"><title>{_text(title)}</title><style>{_STYLE}</style></head>
 <body><header><div><h1>{_text(title)}</h1>{_text(app_spec.name)} № {_text(record.get("id"))}</div>
-<div>{_text(company)}<br>{_text(profile.get("address"))}<br>適格請求書登録番号　{_text(registration)}</div></header>
-<table>{"".join(rows)}</table>{taxes}
-<h2>承認履歴</h2><section>{"".join(stamps) or "未承認"}</section></body></html>"""
+<div>{"<br>".join(issuer)}</div></header>
+<table>{"".join(rows)}</table>{taxes}{approvals}</body></html>"""

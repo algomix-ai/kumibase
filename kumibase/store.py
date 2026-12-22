@@ -85,6 +85,33 @@ def _write(method):
     return atomic
 
 
+LOCKED_STATUSES = ("確認済", "承認済")
+_LOCKED = "確認済・承認済のレコードは編集できません。修正が必要な場合は差し戻し後に編集してください。"
+_DIFF_LIMIT = 500
+
+
+def _diff_value(value):
+    if value is None or value == "" or value == []:
+        return "（空）"
+    if isinstance(value, bool):
+        return "はい" if value else "いいえ"
+    if isinstance(value, list):
+        value = "、".join(str(v) for v in value)
+    text = " ".join(str(value).split())
+    return text if len(text) <= 40 else text[:39] + "…"
+
+
+def _diff_summary(app, before, after, keys):
+    labels = {f.key: f.label for f in app.fields}
+    changes = [
+        f"{labels.get(k, k)}: {_diff_value(before.get(k))} -> {_diff_value(after.get(k))}"
+        for k in keys
+        if before.get(k) != after.get(k)
+    ]
+    summary = "; ".join(changes) or "変更なし"
+    return summary if len(summary) <= _DIFF_LIMIT else summary[: _DIFF_LIMIT - 1] + "…"
+
+
 def _csv_cell(value):
     if isinstance(value, list):
         value = ", ".join(value)
@@ -217,6 +244,11 @@ class KumiBaseStore:
         self._audit(app_slug, "app_deleted", actor)
 
     @staticmethod
+    def _check_unlocked(app, record):
+        if app.workflow and record.status in LOCKED_STATUSES:
+            raise PermissionError(_LOCKED)
+
+    @staticmethod
     def _inputs(app, data):
         return {f.key: data[f.key] for f in app.fields if f.type not in ("formula", "status") and f.key in data}
 
@@ -333,18 +365,21 @@ class KumiBaseStore:
             raise ValueError("Expected field values")
         app = self.get_app(app_slug)
         record = self.get_record(app_slug, record_id)
+        self._check_unlocked(app, record)
         merged = self._inputs(app, record.data)
         merged.update(data)
         prepared = self._prepare(app, merged, record.status)
         self.db.execute(
             "UPDATE records SET data=?,updated_at=? WHERE id=?", (_json(prepared), _now(), record_id)
         )
-        self._audit(app_slug, "record_updated", actor, record_id)
+        comment = _diff_summary(app, record.data, prepared, data)
+        self._audit(app_slug, "record_updated", actor, record_id, comment=comment)
         return self.get_record(app_slug, record_id)
 
     @_write
     def delete_record(self, app_slug, record_id, *, actor="member"):
         record = self.get_record(app_slug, record_id)
+        self._check_unlocked(self.get_app(app_slug), record)
         for slug, f in self._references(app_slug):
             rows = self.db.execute("SELECT data FROM records WHERE app_slug=?", (slug,))
             if any(json.loads(row[0]).get(f.key) == record.id for row in rows):
@@ -371,7 +406,7 @@ class KumiBaseStore:
         if edge is None:
             raise ValueError("Transition not allowed")
         if role not in edge.roles:
-            raise PermissionError("Role not allowed")
+            raise PermissionError("現在のロールではこの操作はできません")
         if not isinstance(comment, str) or (
             (edge.require_comment or to_status == "差し戻し") and not comment.strip()
         ):

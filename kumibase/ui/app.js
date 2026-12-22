@@ -4,6 +4,10 @@ const $ = selector => document.querySelector(selector);
 const API = '/api/kumibase/';
 const view = $('#view'), dialog = $('dialog');
 let workspace, role, page, noticeTimer, revision = 0;
+// Mirrors kumibase/store.py LOCKED_STATUSES and kumibase/intake.py LLM_CONFIDENCE.
+const LOCKED_STATUSES = ['確認済', '承認済'];
+const LLM_CONFIDENCE = 0.6;
+const DRAFTS = '下書き抽出';
 
 function el(tag, cls, ...children) {
   const node = document.createElement(tag);
@@ -156,7 +160,9 @@ async function editor(spec, data = {}, draft) {
     control.required = f.required && f.type !== 'checkbox';
     const box = el('label', f.type === 'textarea' ? 'wide' : '', f.label + (f.required ? ' *' : ''), control);
     if (draft && Object.hasOwn(draft.field_confidence, f.key)) {
-      box.append(el('small', 'evidence', Math.round(draft.field_confidence[f.key] * 100) + '% ・ ' + draft.evidence_snippets[f.key]));
+      // Scores are source markers, not probabilities, so never show them as percentages.
+      const source = draft.field_confidence[f.key] === LLM_CONFIDENCE ? 'LLM候補' : 'ルール抽出';
+      box.append(el('small', 'evidence', source + ' ・ 根拠: ' + draft.evidence_snippets[f.key]));
     }
     fields.append(box);
     readers.push(() => {
@@ -206,7 +212,7 @@ function navigation(spec) {
     return b;
   };
   $('nav').replaceChildren(nav('', 'ホーム', icon('home')),
-    nav('inbox', 'AI 下書き', icon('ai'), summary.pending_drafts),
+    nav('inbox', DRAFTS, icon('ai'), summary.pending_drafts),
     el('div', 'nav-title', 'アプリ一覧'),
     ...workspace.apps.map(({spec, count}) => nav('app/' + spec.slug, spec.name, appTile(spec.slug), count)),
     btn('アプリを作成', builder, 'dashed', 'add'));
@@ -216,7 +222,7 @@ function navigation(spec) {
   }, 'icon menu', 'menu');
   menu.setAttribute('aria-label', 'メニュー');
   $('#top').replaceChildren(menu, el('span', 'crumb', 'ワークスペース'), icon('next'),
-    el('strong', '', spec?.name || (page === 'inbox' ? 'AI 下書き' : 'ホーム')), persona());
+    el('strong', '', spec?.name || (page === 'inbox' ? DRAFTS : 'ホーム')), persona());
   const foot = $('#foot');
   foot.replaceChildren(el('strong', 'connection', workspace.demo ? 'デモ環境' : 'ローカル環境'));
   if (workspace.demo) foot.append(btn('デモをリセット', async () => {
@@ -234,7 +240,7 @@ function heading(title, action) {
 function overview() {
   const summary = workspace.summary;
   const stats = [['apps','アプリ',summary.apps],['records','レコード',summary.records],
-    ['approvals','承認待ち', summary.pending_approvals],['ai','AI 下書き',summary.pending_drafts]];
+    ['approvals','承認待ち', summary.pending_approvals],['ai',DRAFTS,summary.pending_drafts]];
   const cards = workspace.apps.map(({spec, count, pending}) => {
     const card = btn('', () => openApp(spec.slug), 'card app');
     card.append(el('div','row',appTile(spec.slug),el('h3','',spec.name),icon('next')),
@@ -435,7 +441,14 @@ async function detail(spec, id, tab = 'コメント') {
     }
   }
   history(tab);
-  body.append(form('変更を保存', () => save('', {data: edit.values()}, 'PATCH'), edit.fields), docs, tabs, log);
+  const changes = form('変更を保存', () => save('', {data: edit.values()}, 'PATCH'), edit.fields);
+  if (spec.workflow && LOCKED_STATUSES.includes(record.status)) {
+    // The server rejects these edits too; keep the drawer read-only to match.
+    for (const control of changes.elements) control.disabled = true;
+    changes.onsubmit = event => event.preventDefault();
+    changes.prepend(el('p', 'hint locked', '確認済・承認済のため編集できません（差し戻し後に編集できます）'));
+  }
+  body.append(changes, docs, tabs, log);
 }
 
 const templates = new Map([
@@ -488,6 +501,7 @@ function builder() {
           spec = result.spec;
           const report = result.report;
           preview.append(el('p','hint',report.encoding + ' ・ ' + report.row_count + ' 行　除外列　' + (report.skipped_columns.join('、') || 'なし')),
+            ...(report.warnings || []).map(w => el('small','hint',w)),
             table(spec.fields.map(f => f.label), result.sample.map(r => ({values: spec.fields.map(f => display(f, r[f.key]))}))));
         } else {
           spec = await api('compile', {prompt: text.value});
@@ -517,7 +531,7 @@ function builder() {
 
 async function inbox() {
   if (!workspace.apps.length) {
-    view.replaceChildren(heading('AI 下書き',btn('アプリを作成',builder,'primary','add')),el('p','','まず登録先のアプリを作成してください。'));
+    view.replaceChildren(heading(DRAFTS,btn('アプリを作成',builder,'primary','add')),el('p','','まず登録先のアプリを作成してください。'));
     return;
   }
   const target = select(workspace.apps.map(({spec}) => [spec.slug,spec.name]), findSpec('deals')?.slug);
@@ -527,7 +541,9 @@ async function inbox() {
     raw.value = '件名：春の展示会チラシ制作\n顧客名：架空デザイン合同会社\nいつもお世話になっております。下記の内容でお見積りをお願いします。\n金額：18万円\n納期：2027年2月15日\n備考：A4両面、500部を希望します。';
   });
   const queue = el('div','stack');
-  view.replaceChildren(heading('AI 下書き承認トレイ'), el('section','card panel',
+  view.replaceChildren(heading('下書き承認トレイ'), el('section','card panel',
+    el('p','hint','既定ではオフラインのルール抽出（「金額：」などのラベルや書式）で下書きを作成します。' +
+      'オプションの LLM は運用者が設定した場合のみ使用します。登録前に必ず内容を確認してください。'),
     form('下書きを作成', async () => {
       await api('apps/' + target.value + '/intake', {raw_text: raw.value});
       await refresh();

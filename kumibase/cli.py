@@ -12,13 +12,17 @@ from .documents import render_document_html
 from .models import ROLES, TITLES
 from .store import KumiBaseStore
 
+DEFAULT_DB = Path("kumibase.db")
+# Synthetic demo data must never land in (or reset) the real default workspace.
+DEMO_DB = Path("kumibase_demo.db")
+
 
 def _parser():
     parser = argparse.ArgumentParser(prog="kumibase")
-    parser.add_argument("--db", type=Path, default=Path("kumibase.db"))
+    parser.add_argument("--db", type=Path, default=None, help=f"SQLite path (default: {DEFAULT_DB})")
     commands = parser.add_subparsers(dest="command", required=True)
     server = commands.add_parser("serve", help="Run a trusted single-team workspace without authentication")
-    server.add_argument("--db", type=Path, default=argparse.SUPPRESS)
+    server.add_argument("--db", type=Path, default=argparse.SUPPRESS, help=f"With --demo: {DEMO_DB}")
     server.add_argument("--host", default="127.0.0.1")
     server.add_argument("--port", type=int, default=8765)
     server.add_argument("--demo", action="store_true", help="Seed an empty workspace with synthetic data")
@@ -83,8 +87,15 @@ def _run(args):
             sys.stdout.buffer.write(content)
 
 
-def main(argv=None):
+def parse_args(argv=None):
     args = _parser().parse_args(argv)
+    if args.db is None:
+        args.db = DEMO_DB if args.command == "serve" and args.demo else DEFAULT_DB
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
     try:
         result = _run(args)
         if result is not None:

@@ -5,6 +5,13 @@ import re
 from .compiler import _AMOUNT, _DATE, _EMAIL, _URL, _normalize, _proposal
 from .models import AppSpec
 
+# `field_confidence` keeps these fixed scores for API compatibility. They are
+# source markers, not calibrated probabilities: the UI shows "ルール抽出" for
+# offline regex scores and "LLM候補" only for LLM_CONFIDENCE.
+RULE_LABELED_CONFIDENCE = 0.95
+RULE_UNLABELED_CONFIDENCE = 0.75
+LLM_CONFIDENCE = 0.6
+
 _ALIASES = {
     "title": ["件名", "案件名", "題名", "subject", "title"],
     "customer_name": ["顧客名", "会社名", "顧客", "customer", "client", "customer name"],
@@ -16,7 +23,8 @@ _ALIASES = {
     "notes": ["備考", "notes"],
 }
 _PATTERNS = {
-    "currency": re.compile(r"[¥￥]\s*[\d,]+(?:\.\d+)?\s*万?円?|[\d,]+(?:\.\d+)?\s*(?:万円?|円)"),
+    # The bare-number branch starts only at the start of a digit run (see compiler._AMOUNT).
+    "currency": re.compile(r"[¥￥]\s*[\d,]+(?:\.\d+)?\s*万?円?|(?<![\d,])[\d,]+(?:\.\d+)?\s*(?:万円?|円)"),
     "email": _EMAIL,
     "date": _DATE,
     "url": _URL,
@@ -37,12 +45,17 @@ def extract_intake_draft(
     labels = "|".join(re.escape(s) for s in sorted(aliases, key=len, reverse=True))
     labeled = {}
     if labels:
-        for match in re.finditer(
-            rf"({labels})[ \t]*[:：][ \t]*(.*?)(?=({labels})[ \t]*[:：]|[\r\n]|$)", raw_text, re.I
-        ):
-            key = aliases.get(match[1].casefold())
+        # A value runs to the next "label:" or line break. Locate the heads in
+        # one pass instead of re-testing every label at each value character.
+        heads = list(re.finditer(rf"({labels})[ \t]*[:：][ \t]*", raw_text, re.I))
+        line_break = re.compile(r"[\r\n]")
+        for head, following in zip(heads, heads[1:] + [None]):
+            stop = following.start() if following else len(raw_text)
+            newline = line_break.search(raw_text, head.end(), stop)
+            end = newline.start() if newline else stop
+            key = aliases.get(head[1].casefold())
             if key:
-                labeled[key] = (match[2].strip(" 、"), match[0].strip())
+                labeled[key] = (raw_text[head.end():end].strip(" 、"), raw_text[head.start():end].strip())
     data, confidence, evidence, warnings = {}, {}, {}, []
 
     def add(f, value, snippet, score):
@@ -81,7 +94,7 @@ def extract_intake_draft(
         else:
             continue
         try:
-            add(f, _normalize(f.type, value), snippet, 0.95 if key in labeled else 0.75)
+            add(f, _normalize(f.type, value), snippet, RULE_LABELED_CONFIDENCE if key in labeled else RULE_UNLABELED_CONFIDENCE)
         except ValueError:
             warnings.append(f"確認が必要です: {f.label}")
 
@@ -101,9 +114,9 @@ def extract_intake_draft(
             ):
                 continue
             try:
-                add(fields[key], item["value"], item["snippet"], 0.6)
+                add(fields[key], item["value"], item["snippet"], LLM_CONFIDENCE)
             except (TypeError, ValueError):
-                warnings.append(f"AI候補を除外: {key}")
+                warnings.append(f"LLM候補を除外: {key}")
     warnings.extend(
         f"未入力: {f.label}"
         for f in app_spec.fields

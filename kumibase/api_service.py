@@ -11,7 +11,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .compiler import compile_and_parse_csv, compile_app_from_prompt
+from .compiler import CSVImportError, compile_and_parse_csv, compile_app_from_prompt
 from .documents import _STYLE, render_document_html
 from .models import ROLES, AppSpec
 from .store import KumiBaseStore
@@ -132,7 +132,7 @@ class Workspace:
                     app_id = DEMO_ID
                 resettable = app_id == DEMO_ID
                 if self.hosted and not resettable:
-                    raise PermissionError("Dedicated demo database required")
+                    raise PermissionError("デモ専用のデータベースが必要です")
         with KumiBaseStore(self.db_path) as store:
             if self.demo and not store.db.execute("SELECT 1 FROM apps LIMIT 1").fetchone():
                 store.seed_demo()
@@ -158,9 +158,14 @@ class Workspace:
             with self.connect() as (store, demo):
                 result = self._dispatch(store, demo, method, path, query, payload)
                 return result if isinstance(result, Response) else json_response(result)
-        except PermissionError:
-            return error(403, "操作が許可されていません")
+        except PermissionError as exc:
+            # KumiBase raises PermissionError with user-facing Japanese text only.
+            # OS errors carry an errno and may name local paths, so never echo them.
+            message = str(exc) if exc.errno is None else ""
+            return error(403, message or "操作が許可されていません")
         except (ValueError, csv.Error) as exc:
+            if isinstance(exc, CSVImportError):
+                return error(422, str(exc))
             if str(exc) == "Not found":
                 return error(404, "Not found")
             if str(exc) in ("App already exists", "Draft already reviewed"):
